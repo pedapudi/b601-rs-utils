@@ -119,21 +119,26 @@ def level_q(q1, q2, q3):
     return [q1, q2, q3, q2 - q3, 0.0, 0.0]
 
 
-def ik_level(target, guess, tol=1e-6, iters=50):
-    """Solve q1..q3 so the tip reaches target with the gripper level. Returns (q, error_m)."""
+def pose_q(q1, q2, q3, pitch=0.0, yaw=0.0, roll=0.0):
+    """Joint vector with gripper pitch offset (+pitch = nose up), yaw (+yaw = left), roll (+roll = CCW around +X)."""
+    return [q1, q2, q3, q2 - q3 + pitch, yaw, roll]
+
+
+def ik_pose(target, guess, pitch=0.0, yaw=0.0, roll=0.0, tol=1e-6, iters=50):
+    """Solve q1..q3 so the tip reaches target with the given wrist (pitch, yaw, roll). Returns (q, error_m)."""
     x = list(guess[:3])
     for _ in range(iters):
-        e = _sub(target, tip(level_q(*x)))
+        base = tip(pose_q(*x, pitch, yaw, roll))
+        e = _sub(target, base)
         err = math.sqrt(sum(v * v for v in e))
         if err < tol:
             break
         h = 1e-6
         Jc = []
-        base = tip(level_q(*x))
         for k in range(3):
             xk = x[:]
             xk[k] += h
-            Jc.append([(a - b) / h for a, b in zip(tip(level_q(*xk)), base)])
+            Jc.append([(a - b) / h for a, b in zip(tip(pose_q(*xk, pitch, yaw, roll)), base)])
         J = [[Jc[c][r] for c in range(3)] for r in range(3)]  # 3x3, rows = xyz
         # damped least squares: dx = J^T (J J^T + l^2 I)^-1 e
         lam = 1e-4
@@ -141,9 +146,14 @@ def ik_level(target, guess, tol=1e-6, iters=50):
         y = _solve3(A, e)
         dx = [sum(J[r][c] * y[r] for r in range(3)) for c in range(3)]
         x = [x[k] + dx[k] for k in range(3)]
-    q = level_q(*x)
+    q = pose_q(*x, pitch, yaw, roll)
     e = _sub(target, tip(q))
     return q, math.sqrt(sum(v * v for v in e))
+
+
+def ik_level(target, guess, tol=1e-6, iters=50):
+    """Solve q1..q3 so the tip reaches target with the gripper level. Returns (q, error_m)."""
+    return ik_pose(target, guess, 0.0, 0.0, 0.0, tol=tol, iters=iters)
 
 
 def _solve3(A, b):

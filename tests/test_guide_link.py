@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import socket
 import sys
 import unittest
@@ -87,6 +88,50 @@ class ProtocolTest(unittest.TestCase):
             prompt = json.loads(new.recv(1024))
             self.assertEqual(prompt["state"], "holding")
             self.assertTrue(self.link.lost)
+            self.assertIn("hold on loss", prompt["message"])
+
+    def test_bind_collision_attaches_without_running_a_second_session(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            uid = f"test-{os.getpid()}"
+            address = f"\0b601-guide-{uid}-hardware"
+            listener.bind(address)
+            listener.listen(1)
+            with patch.object(protocol.os, "getuid", return_value=uid), \
+                    patch.object(protocol, "connect_existing", return_value=0) as attach, \
+                    patch.object(protocol.os, "fork", side_effect=AssertionError("unexpected controller")):
+                self.assertEqual(protocol.worker(True, True, False, self.fail), 0)
+                attach.assert_called_once_with(address)
+
+    def test_busy_operator_cannot_preempt_or_change_policy(self):
+        self.link.poll("guiding", {})
+        self.peer.recv(1024)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as new:
+            new.settimeout(1)
+            new.connect(self.link.listener.getsockname())
+            self.link.poll("guiding", {})
+            prompt = json.loads(new.recv(1024))
+            self.assertEqual(prompt["state"], "busy")
+            self.assertIn("guiding", prompt["message"])
+            self.assertEqual(new.recv(1024), b"")
+        self.peer.send(b'{"id":1,"command":"guide off"}')
+        self.assertEqual(self.link.poll("guiding", {}), "guide off")
+        self.assertFalse(self.link.lost)
+
+    def test_immediate_reattach_discards_old_ack_and_never_restores_guide(self):
+        self.link.poll("ready", {})
+        self.peer.recv(1024)
+        self.peer.send(b'{"id":1,"command":"guide on"}')
+        self.peer.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as new:
+            new.settimeout(1)
+            new.connect(self.link.listener.getsockname())
+            self.assertEqual(self.link.poll("ready", {}), "")
+            self.addCleanup(self.link.peer.close)
+            prompt = json.loads(new.recv(1024))
+            self.assertIn("Attached", prompt["message"])
+            self.assertTrue(self.link.lost)
+            new.send(b'{"id":2,"command":"guide on"}')
+            self.assertEqual(self.link.poll("ready", {}), "")
 
 
 class Operator:

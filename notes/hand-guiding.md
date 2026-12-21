@@ -41,13 +41,28 @@ The workstation runs the interactive client. SSH carries commands and feedback. 
 
 **Adding `--hardware` enables a physical session.** Keep a supervisor beside the independent cutoff, secure the base, arrange independent support for the unbraked links, use only the stock closed empty gripper, and clear the entire swept area and fall zone. Start folded with every drive disabled. Use a single CAN controller. For hands-off trials with automatic return, keep everyone clear throughout the entire session including after a disconnect.
 
+### What startup detects
+
+Run the same command each time. Bragg first checks for a controller belonging to your account in the selected mode. Simulation and hardware are separate. If a controller is waiting for an operator, the client attaches and shows the current phase, feedback and existing disconnect policy. A second operator gets a `busy` snapshot and exits without taking control or opening CAN. If the existing endpoint cannot be reached, startup stops. Only a new controller performs a fresh inspection.
+
+On hardware the inspection checks for other CAN receivers, listens for traffic and reads 20 parameters. The seven angles in degrees and filtered currents in amperes are ordered J1–J7, with the gripper last. The six control modes cover J1–J6. The inspection closes the CAN socket between snapshots. The readings are sequential and can become stale. The receiver and traffic checks cannot guarantee exclusive use of a shared bus.
+
+| Startup state | Meaning and next action |
+|---|---|
+| `idle` | J1–J6 are within 4° of folded zero and configured for MIT control. J7 is within 0.15 rad of closed. All seven filtered currents read zero. Independently verify the drives are disabled, the gripper is empty and the path is clear before typing `lift`. |
+| `diagnostic` | An inspection failed, another receiver or traffic was detected, or the arm is outside those limits. Stay clear. Check the reported reason locally. No lift, automatic homing or takeover is available. |
+| `closed` | Inspection ended without commanding motion. This leaves the last motion result file unchanged. |
+
+**Drive enable can remain unknown.** The [motor manual](https://files.seeedstudio.com/products/RobStride/Product%20Literature/RS00/RS00User%20Manual251112.pdf) distinguishes the selected control law (`0x7005`) from drive mode in feedback bits 22–23. A drive can be enabled at zero current. A read-only startup sends only type 17 parameter requests. Even zero-gain MIT frames can change an enabled motor's command. Those frames are reserved for the explicitly authorized lift sequence. The controller checks for reset mode on all six arm joints before enabling any. During motion, `drive_mode_J1_J6` reports 0 for reset, 1 for calibration or 2 for running. See the [protocol notes](robstride-protocol.md) for reply details.
+
 | Command | Effect |
 |---|---|
-| `status` | Report current state and available angles, torque and temperature. An idle session has no motor data. |
-| `lift` | From idle, check the arm, validate the path, require another SSH round trip and lift 50 mm up and forward. |
+| `status` | Refresh the inspection from idle or diagnostic. During motion report feedback from the active loop, including angles, drive modes, torque and temperature. |
+| `quit` | Close an idle or diagnostic inspection. |
+| `lift` | From idle, confirm local checks, repeat the arm checks, validate the path and lift 50 mm up and forward. SSH permission is checked before the first MIT command and again before enable. |
 | `guide on` | From stationary ready, fade stiffness to zero over one second, retain damping and add the bounded holding bias. |
 | `guide off` | During the fade or guiding, capture the measured pose and restore stiffness over one second. |
-| `return` | Once holding steady for a second and visually clear, check the rejoin path, descend, fade gains, check folded stability and confirm disable. From idle this ends without commanding the arm. |
+| `return` | Once holding steady for a second and visually clear, check the rejoin path, descend, fade gains, check folded stability and confirm disable. From idle or diagnostic this only closes the inspection. |
 
 Type commands one at a time after seeing the corresponding state. One guide interval is permitted per lift. An automatic end to guiding also captures the pose. A guide time limit, a boundary or a disconnect never authorizes a second guide interval. A new session starts from folded rest.
 
@@ -67,13 +82,13 @@ ssh bragg.lan 'cat ~/.local/state/b601-rs-utils/last-guide-hardware.json'
 
 ### Recover a session that is still holding
 
-Use `--attach` only for a worker that is still active. The client reconnects to the controller on Bragg. The controller keeps its original policy. From the workstation use the same host and simulation or hardware mode as before.
+Rerun the original command with the same host and simulation or hardware mode. The controller keeps its original policy even if the new command specifies another one. For example, reconnect to the simulator with
 
 ```bash
-python3 scripts/hand-guide.py --ssh-control bragg.lan --attach
+python3 scripts/hand-guide.py --ssh-control bragg.lan
 ```
 
-For a physical session include `--hardware` as well. Enter `status`. When the arm is holding steady and the whole path is clear, enter `return`. If the worker is already returning, wait for the final result. Reconnecting never resumes guiding. After confirmed disable, start a fresh session without `--attach` to lift again. If the worker has exited, check the final result and actual drive state. A missing worker alone cannot confirm disable.
+For a physical session include `--hardware` as well. Enter `status`. When the arm is holding steady and the whole path is clear, enter `return`. If the worker is already returning, wait for the final result. Reconnecting never resumes guiding. To require an existing worker and skip fresh startup entirely, add `--attach`. If the worker has exited, check the final result and actual drive state. A missing worker alone cannot confirm disable.
 
 The worker uses a same-user Linux abstract socket for reconnects and does not open a network port. It runs outside the SSH session's process group. The host must allow user processes to continue after logout. No permanent service is installed. After a session ends, check `~/.local/state/b601-rs-utils/last-guide-hardware.json` on Bragg for its result and completion timestamp. Simulations use `last-guide-simulation.json`. A prior result can still exist while a new session is running. Verify the timestamp and final drive state before approaching.
 

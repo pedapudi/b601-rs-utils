@@ -5,6 +5,8 @@ import fcntl
 import importlib.util
 import math
 import os
+import select
+import socket
 import struct
 import sys
 import termios
@@ -15,7 +17,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import b601_kin as kin
-from b601_can import DT, LIM, RATE, Abort, Bus, FeedbackFault
+from b601_can import (
+    DT,
+    FRAME,
+    LIM,
+    RATE,
+    Abort,
+    Bus,
+    FeedbackFault,
+    parse_frame,
+    read_parameter,
+    unexpected_traffic,
+)
 from b601_gravity import FF_SCALE, gravity_torques, measured_gravity_torques
 from b601_motion import disable_confirmed, record_status
 
@@ -116,6 +129,9 @@ def support_bias(ready, positions, gains):
 
 
 class GuideBus(Bus):
+    def read_param(self, m, index, kind):
+        return read_parameter(self.s, m, index, kind, exclusive=True)
+
     @staticmethod
     def decode(m, ident, data):
         st = Bus.decode(m, ident, data)
@@ -145,42 +161,98 @@ def short_lift(trace, rest):
     return path
 
 
-def preflight(bus):
-    ids = bus.active_ids
-    rest = [bus.read_param(m, 0x7019, "f32") for m in ids]
-    if not all(math.isfinite(q) and abs(q) <= REST_LIMIT for q in rest) or any(
-            bus.read_param(m, 0x7005, "u8") for m in ids):
-        raise Abort("start with J1–J6 folded on the stops in MIT mode")
-    jaw = bus.read_param(7, 0x7019, "f32")
-    if not math.isfinite(jaw) or abs(jaw) > 0.15:
-        raise Abort("close and unload the stock gripper before starting")
-    # A zero filtered current is a necessary check on this installation. The
-    # run-mode parameter alone only selects the control law.
-    if any(bus.read_param(m, 0x701A, "f32") != 0 for m in [*ids, 7]):
-        raise Abort("unexpected motor current at folded rest")
+def read_rest(read):
+    """One set of physical checks shared by inspection and the fresh lift preflight."""
+    angles = [read(m, 0x7019, "f32") for m in range(1, 8)]
+    modes = [read(m, 0x7005, "u8") for m in range(1, 7)]
+    currents = [read(m, 0x701A, "f32") for m in range(1, 8)]
+    if not all(math.isfinite(x) for x in angles + currents):
+        raise FeedbackFault("invalid position or filtered current")
+    issues = []
+    if any(abs(q) > REST_LIMIT for q in angles[:6]):
+        issues.append("J1–J6 outside the folded range")
+    if any(modes):
+        issues.append("J1–J6 must be in MIT mode")
+    if abs(angles[6]) > 0.15:
+        issues.append("stock gripper outside the closed range")
+    if any(currents):
+        issues.append("unexpected motor current at folded rest")
+    return angles[:6], {
+        "degrees": [round(math.degrees(q), 4) for q in angles],
+        "run_mode_J1_J6": modes, "filtered_current_A": currents,
+        "drive_enable": "unknown", "issues": issues,
+    }
+
+
+def preflight(bus, *, display=False):
+    rest, status = read_rest(bus.read_param)
+    if display:
+        print("Startup inspection (J1–J7)", status)
+    if status["issues"]:
+        raise Abort(", ".join(status["issues"]))
     return rest
 
 
+def require_free_can(iface="can0"):
+    tables = list(Path("/proc/net/can").glob("rcvlist_*"))
+    if not tables:
+        raise Abort("cannot check CAN receivers")
+    for table in tables:
+        listing = table.read_text()
+        if f"({iface}: no entry)" not in listing or "(any: no entry)" not in listing:
+            raise Abort(f"another CAN receiver is active or {iface} is unavailable")
+
+
+def inspect_arm(hardware):
+    if not hardware:
+        _, status = read_rest(lambda *_: 0)
+        status["drive_enable"] = "simulated disabled"
+        return status
+    try:
+        require_free_can()
+        with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as sock:
+            sock.bind(("can0",))
+            # Listen through one control period before sending even parameter reads.
+            if select.select([sock], [], [], DT)[0]:
+                raise unexpected_traffic(parse_frame(sock.recv(FRAME.size)))
+            _, status = read_rest(partial(read_parameter, sock, exclusive=True, tries=1))
+            return status
+    except (Abort, OSError) as exc:
+        return {"drive_enable": "unknown", "issues": [str(exc)]}
+
+
 def remote_session(link, hardware):
-    trace = load_trace()
-    link.message = ("Physical arm." if hardware else "Simulated arm.") + (
-        " Hands OFF. Lift authorizes automatic return on link loss. Keep the entire path clear."
-        if link.return_on_loss else " Link loss requests hold. Reattach to check status and request return.")
+    policy = ("Hands OFF. Lift authorizes automatic return on link loss. Keep the entire path clear."
+              if link.return_on_loss else "Link loss requests hold. Reconnect to check status and request return.")
+    snapshot = None
     while not link.lost:
-        command = link.poll("idle", {})
-        if command == "lift":
+        if snapshot is None:
+            snapshot = inspect_arm(hardware)
+            state = "diagnostic" if snapshot["issues"] else "idle"
+            if state == "diagnostic":
+                link.message = "Lift blocked. Keep clear. Use status to recheck or quit to close."
+            else:
+                arm = ("Physical arm within folded limits. Typing lift confirms you verified locally "
+                       "that drives are disabled and the gripper is empty."
+                       if hardware else "Simulated arm.")
+                link.message = f"{arm} {policy} Use status to refresh or quit to close."
+        command = link.poll(state, {}, snapshot=snapshot)
+        if command == "status":
+            snapshot = None
+        elif command == "lift" and state == "idle" and not link.lost:
+            link.lift_requested = True
             break
-        if command == "return":
-            return "Ended before lift. No motor commands."
+        elif command in ("return", "quit"):
+            return "Ended before lift. No motion commands."
+        elif command:
+            link.message = "Lift requires idle. Use status to recheck or quit to close."
         time.sleep(DT)
     else:
-        return "Disconnected before lift. No motor commands."
+        return "Disconnected before lift. No motion commands."
 
+    trace = load_trace()
     if hardware:
-        for table in Path("/proc/net/can").glob("rcvlist_*"):
-            listing = table.read_text()
-            if "(can0: no entry)" not in listing or "(any: no entry)" not in listing:
-                raise Abort("another CAN receiver is active")
+        require_free_can()
         bus = GuideBus("can0", trace.IDS, trace.KP, trace.KD)
     else:
         spec = importlib.util.spec_from_file_location("sim", Path(__file__).with_name("sim-trace-circle.py"))
@@ -323,14 +395,18 @@ def ssh_guide(link, tick, state, ready, quiet, trace):
 def run_hardware(bus, button, key, terminal, trace, *, link=None):
     ids = bus.active_ids
     if link is None:
-        preflight(bus)
+        preflight(bus, display=True)
         print("Drive communication timeouts (50 µs/count, zero retains command):",
               [bus.read_param(m, 0x7028, "u32") for m in ids])
-        if held(button, key) or input("With arm clear for lift, type LIFT: ") != "LIFT":
+        if held(button, key) or input("Confirm disabled drives and clear lift path by typing LIFT: ") != "LIFT":
             raise Abort("lift cancelled")
     rest = preflight(bus)
     path = short_lift(trace, rest)
     ready = next(q for phase, q, _ in path if phase == "hold")
+    # Even zero-gain MIT frames replace the last command on an energized drive.
+    # Require live permission before this first command as well as before enable.
+    if link is not None:
+        link.confirm_before_enable()
     # Check the entire group before enabling even the first joint.
     resting = bus.mit_all(rest, 0.0, [0.0] * len(ids))
     for m in ids:
@@ -507,7 +583,7 @@ def main(argv=None):
     parser.add_argument("--deadman-key", choices=DEADMAN_KEYS, default="gamepad-a",
                         help="hold gamepad A (default) or keyboard Space for guide consent")
     remote = parser.add_mutually_exclusive_group()
-    remote.add_argument("--ssh-control", metavar="HOST", help="connect to a robot-local worker through SSH")
+    remote.add_argument("--ssh-control", metavar="HOST", help="reconnect over SSH or start with a read-only inspection")
     remote.add_argument("--ssh-worker", action="store_true", help=argparse.SUPPRESS)
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--return-on-loss", action="store_true", default=None,
@@ -515,7 +591,7 @@ def main(argv=None):
     policy.add_argument("--hold-on-loss", dest="return_on_loss", action="store_false",
                         help="capture and hold on disconnect until an operator requests return")
     policy.add_argument("--attach", action="store_true",
-                        help="check status or request return from a disconnected worker, without resuming guiding")
+                        help="only attach to an existing controller, never start a new session")
     a = parser.parse_args(argv)
     if a.ssh_control is not None or a.ssh_worker:
         if a.deadman or a.iface != "can0":
@@ -547,6 +623,7 @@ def main(argv=None):
                 if not termios.tcgetattr(terminal)[3] & termios.ICANON:
                     raise Abort("use a line-oriented interactive terminal")
                 trace = load_trace()
+                require_free_can(a.iface)
                 bus = GuideBus(a.iface, trace.IDS, trace.KP, trace.KD)
                 run_hardware(bus, button, key, terminal, trace)
             finally:

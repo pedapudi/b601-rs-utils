@@ -46,7 +46,15 @@ def parse_frame(raw):
     return ident, data
 
 
-def begin(sock, timeout):
+def unexpected_traffic(reply):
+    if reply and reply[0] >> 24 in (2, 24):
+        ident = reply[0]
+        mode = ("reset", "calibration", "enabled", "unknown")[(ident >> 22) & 3]
+        return FeedbackFault(f"unsolicited J{(ident >> 8) & 255} feedback ({mode}), check controller ownership")
+    return FeedbackFault("unexpected CAN traffic, check controller ownership")
+
+
+def begin(sock, timeout, *, exclusive=False):
     """Separate transactions before sending. Never drain between motors in a batch."""
     deadline = time.monotonic() + timeout
     sock.setblocking(False)
@@ -57,13 +65,15 @@ def begin(sock, timeout):
             except BlockingIOError:
                 return deadline
             # Discard old replies but never swallow motor resets or fault reports.
-            parse_frame(raw)
+            reply = parse_frame(raw)
+            if exclusive:
+                raise unexpected_traffic(reply)
         raise FeedbackFault("CAN backlog exceeded transaction deadline")
     finally:
         sock.settimeout(timeout)
 
 
-def collect(sock, want_type, motors, deadline, host=HOST, index=None):
+def collect(sock, want_type, motors, deadline, host=HOST, index=None, *, exclusive=False):
     got = {}
     while len(got) < len(motors) and (left := deadline - time.monotonic()) > 0:
         sock.settimeout(left)
@@ -75,12 +85,15 @@ def collect(sock, want_type, motors, deadline, host=HOST, index=None):
         if time.monotonic() > deadline:
             break
         if reply is None:
+            if exclusive:
+                raise unexpected_traffic(reply)
             continue
         ident, data = reply
         m = (ident >> 8) & 0xFF
-        if ident >> 24 != want_type or m not in motors or ident & 0xFF != host:
-            continue
-        if index is not None and data[:4] != struct.pack("<H2x", index):
+        if (ident >> 24 != want_type or m not in motors or ident & 0xFF != host
+                or (index is not None and data[:4] != struct.pack("<H2x", index))):
+            if exclusive:
+                raise unexpected_traffic(reply)
             continue
         if m in got:
             raise FeedbackFault(f"J{m} duplicate reply within one transaction")
@@ -88,15 +101,15 @@ def collect(sock, want_type, motors, deadline, host=HOST, index=None):
     return got
 
 
-def read_parameter(sock, motor, index, kind, host=HOST, timeout=0.05, tries=3):
+def read_parameter(sock, motor, index, kind, host=HOST, timeout=0.05, tries=3, *, exclusive=False):
     if not 1 <= motor <= 7 or not 0 <= host <= 0xFF:
         raise ValueError("invalid B601-RS motor or host ID")
     cid = CAN_EFF_FLAG | (0x11 << 24) | (host << 8) | motor
     request = FRAME.pack(cid, 8, struct.pack("<H6x", index))
     for _ in range(tries):
-        deadline = begin(sock, timeout)
+        deadline = begin(sock, timeout, exclusive=exclusive)
         sock.send(request)
-        reply = collect(sock, 0x11, [motor], deadline, host, index).get(motor)
+        reply = collect(sock, 0x11, [motor], deadline, host, index, exclusive=exclusive).get(motor)
         if reply is not None:
             ident, data = reply
             status = (ident >> 16) & 0xFF

@@ -113,6 +113,29 @@ prompt(4, "disabled")
         self.assertEqual(result, 0, errors)
         self.assertIn("State: guiding", output)
 
+    def test_diagnostic_refuses_lift_allows_quit_and_never_claims_disable(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            result, output, errors = self.run_worker(r"""
+operator = int(sys.argv[1])
+prompt(1, "diagnostic")
+expect(1)
+os.write(operator, b"lift\n")
+prompt(2, "diagnostic")
+expect(2)
+os.write(operator, b"quit\n")
+prompt(3, "diagnostic")
+expect(3, "quit")
+prompt(4, "closed")
+assert not sys.stdin.readline()
+""", read_fd, write_fd)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+        self.assertEqual(result, 0, errors)
+        self.assertIn("State: closed", output)
+        self.assertNotIn("disabled", output)
+
     def test_operator_eof_sends_no_command(self):
         read_fd, write_fd = os.pipe()
         try:

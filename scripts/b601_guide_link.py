@@ -1,7 +1,9 @@
 """Bragg side of hand guiding. Only the disposable relay owns SSH pipes."""
+import errno
 import json
 import math
 import os
+import select
 import signal
 import socket
 import struct
@@ -13,6 +15,12 @@ from pathlib import Path
 # Five missed 100 ms exchanges end consent, independently of SSH's TCP timeout.
 PERIOD = 0.1
 LEASE = 0.5
+TERMINAL = {"closed": 0, "disabled": 0, "fault": 2, "busy": 2}
+
+
+def same_user(sock):
+    _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return uid == os.getuid()
 
 
 def telemetry(st):
@@ -20,6 +28,7 @@ def telemetry(st):
         return {}
     axes = [st[m] for m in range(1, 7)]
     return {"degrees": [round(math.degrees(w["pos"]), 4) for w in axes],
+            "drive_mode_J1_J6": [w["mode"] for w in axes],
             "torque_Nm": [round(w["tau"], 4) for w in axes],
             "temperature_C": [w["temp"] for w in axes]}
 
@@ -40,6 +49,7 @@ class Link:
         self.message = ""
         self.want_status = False
         self.history = []
+        self.lift_requested = False
 
     def _drop(self):
         self.peer.close()
@@ -47,22 +57,41 @@ class Link:
         self.pending = None
         self.lost = True
         self.history.append("link lost")
-        self.message = ("Reconnected. Hands off, automatic return requested." if self.return_on_loss
-                        else "Reconnected. Guiding cannot resume. Check clearance before return.")
         self.want_status = True
 
-    def _accept(self):
+    def _accept(self, st, snapshot):
         try:
             peer, _ = self.listener.accept()
         except OSError:
             return
-        _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if uid != os.getuid() or self.peer is not None:
+        if not same_user(peer):
             peer.close()
             return
         peer.setblocking(False)
+        policy = "return on loss" if self.return_on_loss else "hold on loss"
+        if self.peer is not None:
+            # Resolve a departed operator even if its last ACK is still queued.
+            events = select.poll()
+            events.register(self.peer, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+            if events.poll(0) or (self.pending and time.monotonic() - self.pending[0] >= LEASE):
+                self._drop()
+        if self.peer is not None:
+            # A second operator can see the current state but cannot take the lease.
+            try:
+                peer.send(json.dumps({
+                    "id": 1, "state": "busy",
+                    "message": f"Another operator is connected. Controller is {self.state} ({policy}).",
+                    "status": snapshot if snapshot is not None else telemetry(st),
+                }, allow_nan=False).encode())
+            except (OSError, ValueError):
+                pass
+            peer.close()
+            return
         self.peer = peer
         self.next_send = 0
+        self.history.append("attached")
+        self.message = (f"Attached to existing controller ({policy}). Guiding cannot resume. "
+                        "Keep clear. Check status before requesting return. " + self.message).strip()
 
     def confirm_before_enable(self):
         """Require a fresh round-trip after planning, before any enable command."""
@@ -77,14 +106,14 @@ class Link:
         if self.lost:
             raise RuntimeError("lost connection before enable")
 
-    def poll(self, state, st):
+    def poll(self, state, st, *, snapshot=None):
         now = time.monotonic()
         if state != self.state:
             self.state = state
             self.history.append(state)
             self.next_send = 0
             self.want_status = True
-        self._accept()
+        self._accept(st, snapshot)
         if self.peer is None:
             return ""
         try:
@@ -107,8 +136,14 @@ class Link:
                 if command == "status":
                     self.want_status = True
                     self.next_send = 0
+                    if snapshot is not None:
+                        return "status"
+                elif self.lost and command in ("lift", "guide on"):
+                    self.message = "Guiding cannot resume after disconnect."
                 elif command and command != "guide off" and offered != state:
                     self.message = "State changed. Command discarded."
+                elif command == "quit" and snapshot is not None:
+                    return command
                 elif command in ("lift", "guide on", "guide off", "return"):
                     self.next_send = 0
                     return command
@@ -118,8 +153,10 @@ class Link:
             if now >= self.next_send:
                 self.seq += 1
                 prompt = {"id": self.seq, "state": state, "message": self.message}
+                if self.lost:
+                    prompt["recovery"] = True
                 if self.want_status:
-                    prompt["status"] = telemetry(st)
+                    prompt["status"] = snapshot if snapshot is not None else telemetry(st)
                 self.peer.send(json.dumps(prompt, allow_nan=False).encode())
                 self.pending = now, state
                 self.next_send = now + PERIOD
@@ -154,8 +191,8 @@ def relay(sock):
             sys.stdout.buffer.write(raw + b"\n")
             sys.stdout.buffer.flush()
             state = json.loads(raw)["state"]
-            if state in ("disabled", "fault"):
-                return 0 if state == "disabled" else 2
+            if state in TERMINAL:
+                return TERMINAL[state]
             line = sys.stdin.buffer.readline(1024)
             if not line.endswith(b"\n"):
                 break
@@ -163,17 +200,37 @@ def relay(sock):
     return 2
 
 
+def connect_existing(address):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        try:
+            conn.settimeout(LEASE)
+            conn.connect(address)
+        except OSError as exc:
+            print(f"Existing controller unavailable ({exc}). No new controller started.", file=sys.stderr)
+            return 2
+        if not same_user(conn):
+            print("Controller belongs to another user.", file=sys.stderr)
+            return 2
+        conn.settimeout(None)
+        return relay(conn)
+
+
 def worker(hardware, return_on_loss, attach, session):
     """One controller per user and mode. No network listener or persistent service."""
     mode = "hardware" if hardware else "simulation"
     address = f"\0b601-guide-{os.getuid()}-{mode}"
     if attach:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
-            conn.connect(address)
-            return relay(conn)
+        return connect_existing(address)
 
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    listener.bind(address)
+    # Binding elects one owner atomically, even for simultaneous SSH starts.
+    try:
+        listener.bind(address)
+    except OSError as exc:
+        listener.close()
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        return connect_existing(address)
     listener.listen(1)
     listener.setblocking(False)
     local, remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -193,9 +250,13 @@ def worker(hardware, return_on_loss, attach, session):
     state = "fault"
     try:
         message = session(link)
-        state = "disabled"
+        state = "disabled" if link.lift_requested else "closed"
     except Exception as exc:  # noqa: BLE001 - report any uncaught failure at the process boundary
         message = f"{type(exc).__name__}: {exc}. Check drive state locally. Torque may persist."
+    if not link.lift_requested:
+        # A read-only inspection must preserve the last actual motion result.
+        link.finish(state, message)
+        os._exit(TERMINAL[state])
     try:
         # Save only after control has ended, including when the operator disconnected.
         folder = Path.home() / ".local/state/b601-rs-utils"
@@ -208,4 +269,4 @@ def worker(hardware, return_on_loss, attach, session):
     except OSError:
         pass
     link.finish(state, message)
-    os._exit(0 if state == "disabled" else 2)
+    os._exit(TERMINAL[state])

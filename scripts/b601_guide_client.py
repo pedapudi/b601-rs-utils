@@ -8,8 +8,13 @@ import sys
 import termios
 import time
 
+from b601_guide_link import TERMINAL
+
 COMMANDS = ("lift", "guide on", "guide off", "status", "return")
 GUIDING_COMMANDS = ("guide off", "status")
+STATE_COMMANDS = {"softening": GUIDING_COMMANDS, "guiding": GUIDING_COMMANDS,
+                  "diagnostic": ("status", "quit", "return"), "idle": ("lift", "status", "quit", "return"),
+                  "holding": ("status", "return"), "ready": ("guide on", "guide off", "status", "return")}
 HOST = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*", re.ASCII)
 START_TIMEOUT = 15.0  # SSH setup, before the worker issues its first prompt.
 PROMPT_TIMEOUT = 2.0  # Local diagnostics only. The worker enforces its own lease.
@@ -65,6 +70,7 @@ def _exchange(operator_fd, worker_out, worker_in):
     partial = False
     previous_id = 0
     state = None
+    allowed = ()
     buffered = b""
     deadline = time.monotonic() + START_TIMEOUT
     while True:
@@ -78,7 +84,6 @@ def _exchange(operator_fd, worker_out, worker_in):
             if data:
                 fresh_line = data.endswith(b"\n") and data.count(b"\n") == 1 and not partial and not more_input
                 partial = not data.endswith(b"\n") or more_input
-                allowed = GUIDING_COMMANDS if state in ("softening", "guiding") else COMMANDS
                 if pending or not fresh_line or state is None:
                     pending = ""
                     print("Discarded queued or incomplete input. Enter one command at a time.", flush=True)
@@ -104,6 +109,9 @@ def _exchange(operator_fd, worker_out, worker_in):
                 state_changed = state != prompt["state"]
                 finishing_softening = state == "softening" and prompt["state"] == "guiding"
                 state = prompt["state"]
+                allowed = STATE_COMMANDS.get(state, COMMANDS)
+                if prompt.get("recovery"):
+                    allowed = ("status", "return") if state in ("holding", "ready") else ("status",)
                 if state_changed:
                     if not finishing_softening or pending != "guide off":
                         pending = ""
@@ -111,7 +119,7 @@ def _exchange(operator_fd, worker_out, worker_in):
                     # Guiding accepts only OFF and the read-only status query.
                     if tty and not finishing_softening:
                         termios.tcflush(operator_fd, termios.TCIFLUSH)
-                if state not in ("disabled", "fault") and not operator_closed:
+                if state not in TERMINAL and not operator_closed:
                     # If several prompts arrived together, use only the newest state.
                     command = pending if index == len(lines) - 1 and not buffered else ""
                     reply = json.dumps({"id": previous_id, "command": command}).encode("ascii") + b"\n"
@@ -124,10 +132,12 @@ def _exchange(operator_fd, worker_out, worker_in):
                     print(prompt["message"], flush=True)
                 if "status" in prompt:
                     print(json.dumps(prompt["status"], sort_keys=True), flush=True)
-                if state == "disabled":
-                    return 0
+                if state_changed and state in STATE_COMMANDS:
+                    print("Commands: " + ", ".join(allowed), flush=True)
                 if state == "fault":
                     raise OSError("worker reported a fault")
+                if state in TERMINAL:
+                    return TERMINAL[state]
 
         if operator_closed:
             raise OSError("operator input closed")
@@ -149,7 +159,6 @@ def run(host, *, hardware, return_on_loss, attach):
             with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ssh:
                 try:
                     os.set_blocking(ssh.stdin.fileno(), False)
-                    print("Commands: " + ", ".join(COMMANDS), flush=True)
                     return _exchange(operator_fd, ssh.stdout.fileno(), ssh.stdin.fileno())
                 finally:
                     ssh.stdin.close()
@@ -161,13 +170,8 @@ def run(host, *, hardware, return_on_loss, attach):
             os.set_blocking(operator_fd, was_blocking)
     except (ValueError, OSError, KeyboardInterrupt) as exc:
         reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
-        if attach:
-            recovery = "Check the existing worker's status or its latest result on the robot host."
-        elif return_on_loss:
-            recovery = ("The worker will attempt a checked return if able. Verify the latest result on "
-                        "the robot host. Use --attach only if the worker is still active.")
-        else:
-            recovery = "Use --attach to check status, then request return once the path is clear."
+        recovery = ("The existing policy determines checked return or hold. Reconnect with the same command "
+                    "or use --attach for an existing worker only. Verify the latest result on the robot host.")
         print(f"SSH hand-guide session ended ({reason}). The arm state is unconfirmed. "
               f"Keep clear. {recovery}", file=sys.stderr, flush=True)
         return 2

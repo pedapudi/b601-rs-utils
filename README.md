@@ -34,6 +34,8 @@ The hand and circle harnesses use simulated joints. The 3D preview disables geom
 
 Run one CAN client at a time. Discovery replies share a format with reset announcements. Interleaved command sources can also make a status reply ambiguous.
 
+For [SSH hand guiding](notes/hand-guiding.md#control-over-ssh), run the same command to start or reconnect. Use `python3 scripts/hand-guide.py --ssh-control bragg.lan` for simulation. Add `--hardware` for the physical arm. A fresh physical session reads positions and currents before accepting commands. An existing controller retains its original disconnect policy. Use `status` to refresh and `quit` to end a pre-lift inspection.
+
 ## Bragg and renamed checkouts
 
 Both hosts use `~/git/b601-rs-utils`. Use [the camera and preview guide](notes/hand-following.md) for dependency setup, SSH forwarding and hardware controls.

@@ -2,7 +2,7 @@
 
 Run `python3 scripts/hand-guide.py` for an offline push-and-release demonstration. It applies a 1 N·m push to the gravity-loaded elbow for half a second, then releases it. In the idealized plant the joint slows and stays near its new position. The model uses illustrative diagonal inertias and matching calibrated gravity on the plant and controller sides. It demonstrates the control law, without predicting contact forces, stiction or drift on a real arm.
 
-The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero. It never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. Only the short 5 cm forward / 5 cm up stock lift and descent have prior hardware evidence. The measured-angle gravity calculation has also run on the physical arm at full position stiffness. Free guiding, capture and the local return segment have only offline coverage.
+The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero. It never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. Only the short 5 cm forward / 5 cm up stock lift and descent have prior hardware evidence. The physical arm completed a [hands-off test at full and half position stiffness](gravity-trials-2026-12-21.md). Free guiding, capture and the local return segment have only offline coverage.
 
 ## Holding torque and drift
 

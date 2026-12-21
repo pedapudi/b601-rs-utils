@@ -19,7 +19,7 @@ The hand and circle harnesses use simulated joints. The 3D preview disables geom
 
 ## Two gravity demos
 
-[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Its experimental hardware path requires independent support, local consent and a separate return command. The measured-angle control loop has completed a supervised lift on Bragg. Free hand guiding still needs physical validation.
+[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Its experimental hardware path requires independent support, local consent and a separate return command. The measured-angle control loop completed [supervised lifts and a half-stiffness hold on Bragg](notes/gravity-trials-2026-12-21.md). Free hand guiding still needs physical validation.
 
 ## Which commands can reach the arm?
 

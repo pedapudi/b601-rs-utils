@@ -1,6 +1,6 @@
 # Webcam hand-gesture following (`scripts/follow-hand.py`)
 
-Follows a human's hand in 3D using an attached USB webcam and MediaPipe `HandLandmarker`, smoothly driving J1–J6 (level gripper) and interpolating the J7 gripper between closed fist (`0%`) and open palm (`100%`).
+The webcam controls a simulated arm by default. Both browser previews listen on `127.0.0.1`. Physical hand following requires `--allow-hardware`. See [Hardware controls](#hardware-controls) before using that flag.
 
 ## Setup
 
@@ -44,45 +44,53 @@ The arm's `base_link` frame has `+X` forward, `+Y` robot left, and `+Z` up.
       - **Twist forearm** (pronation / supination — turning palm/wrist around forearm axis) → **`J6` roll** (spin gripper jaws ±110°)
     - In **`pov` view** (horizontal palm-down neutral): 1:1 anatomical pitch, yaw, and roll.
   - Filtered with One-Euro filters, protected against mid-twist handedness label flicker, smoothly interpolated during the `--engage-s` ramp, and safely clamped (`±54°` pitch, `±70°` yaw, `±110°` roll, plus a table-height floor guard).
-- **Gripper (`J7`)** interpolates smoothly between `--gripper-closed-rad` (`0.0` rad) and `--gripper-open-rad` (`4.5` rad) using 3D finger extension + PIP straightness ratios. Soft default gains (`kp=15`, `kd=0.5`) avoid stalling when grasping objects; pass `--no-gripper` to run J1–J6 only.
+- **Gripper (`J7`)** interpolates smoothly between `--gripper-closed-rad` (`0.0` rad) and `--gripper-open-rad` (`4.5` rad) using 3D finger extension + PIP straightness ratios. The default gains are `kp=15` and `kd=0.5`. Pass `--no-gripper` to run J1–J6 only.
 
-## Usage
+## Run a preview
 
-**One command** runs the always-on simulation AND provides browser **ARM REAL ROBOT / DISARM REAL ROBOT** controls for `can0`:
+Start in `~/git/b601-rs-utils` on the host with the webcam. For an environment copied from an older path, see [renamed checkouts](../README.md#bragg-and-renamed-checkouts).
 
-1. **Interactive 3D MuJoCo + Viser UI** *(recommended — open `http://127.0.0.1:8080/`)*:
+Run one preview at a time. Both examples use port 8080. Open [the preview](http://127.0.0.1:8080/) on that host. For a preview running on Bragg, run this tunnel on the viewing computer and open the same address there.
+
+```bash
+ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 bragg.lan
+```
+
+1. **Interactive 3D preview**
+
    ```bash
-   .venv/bin/python scripts/sim-follow-hand-3d.py --mode external --res=1080p
-   # new user? launch straight into the interactive 8-step walkthrough:
    .venv/bin/python scripts/sim-follow-hand-3d.py --mode external --res=1080p --tutorial
-   # or shoulder-mounted POV:
-   .venv/bin/python scripts/sim-follow-hand-3d.py --mode pov --res=1080p
    ```
-   - **Interactive Walkthrough / Tutorial:** Pass `--tutorial` or open the **`Tutorial`** tab → **`Start / Restart`** in the browser sidebar (or click **`Tutorial`** in the 2D Web UI) for a live 8-step guided practice in simulation—neutral pose, left/right/up/down, forward/back depth, gripper open/close, J4 pitch, J5 yaw, J6 roll, and clutch hold + arming safety—with automatic progress detection and Next/Skip controls.
-   - **Floating Webcam & Wrist Leveling:** The live webcam stream floats in its own draggable top-left window. In the **`Control`** tab, color-coded `J4 Pitch` / `J5 Yaw` / `J6 Roll` leveling cues show which hand motion levels each axis, and **`Set Level Here`** calibrates your comfortable hand posture as exact `(0°, 0°, 0°)` level (persisting across clutches; **`Reset Zero`** clears it).
-   - The 3D MuJoCo simulation starts **immediately live** following your webcam hand (works even with no CAN adapter or arm powered off).
-   - When ready to engage the physical arm (base clamped, 1 m clear, arm at rest, `./scripts/can-up.sh` run, operator at 48 V switch), click **`ARM`**:
-     - Connects to `can0`, checks `J1–J6` at rest (`< 4°`) and `run_mode == 0` (if CAN isn't ready, shows the error in the UI without stopping the simulation).
-     - Enables `J1–J7`, lifts off the stops, and **gently ramps/interpolates** (`--engage-s 2.0 s`) the solid arm onto the exact live simulation target while showing the always-on simulation as a translucent cyan ghost.
-   - Click **`DISARM (Return to Rest)`** anytime to smoothly glide back to rest closing the gripper, fade torque onto the stops, disable all motors, and release `can0` — while the 3D simulation keeps running live.
 
-2. **Lightweight 2D side-by-side Web UI** *(same unified always-on sim + on-demand real ARM/DISARM toolbar)*:
+   The eight-step tutorial covers translation, depth, the gripper, wrist rotation and the hand-loss hold. Open the Tutorial tab to restart or skip a step. In the Control tab, **Set Level Here** stores a comfortable wrist posture as zero. **Reset Zero** clears it.
+
+2. **2D camera and arm preview**
+
    ```bash
    .venv/bin/python scripts/follow-hand.py --mode external --res=1080p --web-preview=8080
    ```
 
-3. **Headless automated tests** (no webcam or CAN required):
+3. **Scripted tests without a webcam**
+
    ```bash
    python3 scripts/sim-follow-hand.py
    .venv/bin/python scripts/sim-follow-hand-3d.py --mode pov --scripted --no-viser
    ```
 
-## Control & safety notes
+## Hardware controls
 
-- **Unified always-on sim + controlled real Arm/Disarm:**
-  - The simulation is **always on** and starts live immediately with **Pause/Resume Sim** and **Re-anchor Hand** controls.
-  - **ARM REAL ROBOT** is a controlled physical action: opens `can0` on demand, verifies rest pose & `run_mode == 0`, enables J1–J7 at zero gain, ramps gains, lifts to ready, and runs a **gentle cosine-eased engage ramp** (`--engage-s 2.0`, `state=ramping`) to interpolate smoothly onto the detected hand position & palm openness.
-  - **DISARM REAL ROBOT** is a controlled physical action: never cuts torque in mid-air—smoothly glides back to rest closing the gripper, fades torque onto the stops, disables all real motors, and releases `can0` while the simulation stays live. (`--auto-arm` arms immediately on startup.)
-- **Decoupled threads:** OpenCV + MediaPipe runs in a background thread (~30 Hz even at 1080p) while the RobStride MIT loop runs independently at 100 Hz on the main thread (7 motors = 1400 frames/s ≈ 20% bus load).
-- **Smoothing & clutching:** Raw hand observations pass through a One-Euro filter, are clamped to a verified workspace box (`x ∈ [+2, +24] cm`, `y ∈ [±22] cm`, `z ∈ [+3, +28] cm` relative to rest tip), and are tracked via a zero-overshoot acceleration/speed-limited smoother (`0.20 m/s`, `0.80 m/s²`). When the hand leaves the frame, the arm smoothly brakes and holds; after `--clutch-timeout` (1.5 s) out of view, the next steady hand re-engages with the gentle ramp.
-- **Abort & recovery:** Any fault bit, type-21 fault report, unexpected mid-run type-0 reset announcement, missing reply, temp > 70 °C, or J1–J6 tracking error > `--max-err-deg` (`4.0°`) freezes the arm, glides back to rest closing J7, fades torque on the stops, and disables all motors. J7 tracking error does not trigger an arm abort so grasping objects works safely.
+The examples above keep CAN closed. The launchers reject `--allow-hardware` together with `--sim`, `--dry-run` or the 3D script's `--scripted` option.
+
+In a browser preview, `--allow-hardware` exposes ARM and DISARM. ARM opens the selected CAN interface, checks the rest pose and MIT mode, enables the joints at zero gain, then lifts the arm. The arm ramps toward the hand target over `--engage-s` seconds. While armed, the solid model shows measured angles and the cyan model shows the simulation. Both previews are local operator interfaces. Anyone with access to a hardware-enabled session can affect motion.
+
+**Startup can cause motion.** In the browser, adding `--auto-arm` bypasses the ARM click. Running `follow-hand.py` with `--allow-hardware` and no `--web-preview` also requests arming immediately.
+
+DISARM requests a return to rest while closing J7. The controller checks motor status throughout that motion and the gain fade. A confirmed release requires a reset-mode reply from every enabled motor.
+
+## Tracking and faults
+
+- If 3D landmarks disappear while 2D landmarks remain, the controller holds the last wrist and depth targets. Image-plane motion and gripper tracking continue. To detect a flipped hand label, it compares the new palm orientation with the last valid one. A large rotation across a gap can still be ambiguous.
+- During hand tracking, `--max-wrist-speed` limits the final J4–J6 joint commands, including J4's contribution from leveling the arm. This is a setpoint limit. Actual speed depends on the drives.
+- When the whole hand disappears, the controller decelerates and holds. After `--clutch-timeout` seconds, the next steady hand starts a new engagement.
+- A J1–J6 tracking error above `--max-err-deg` (4° by default) can start a monitored return from a complete measured pose. J7 can lag while grasping an object. This exception provides no force measurement.
+- A reset, drive fault, missing status, unexpected drive mode, temperature above 70 °C or failed return stops further trajectory commands. An unconfirmed release also leaves drive state unknown. The browser shows `faulted`, displays the error and blocks further hardware requests for the session. Torque may persist. A displayed pose can be the last received sample. See [the controller limits](../README.md#what-a-fault-means).

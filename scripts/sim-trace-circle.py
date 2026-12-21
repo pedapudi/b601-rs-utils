@@ -22,6 +22,8 @@ sys.path.insert(0, HERE)
 spec = importlib.util.spec_from_file_location("tc", os.path.join(HERE, "trace-circle.py"))
 tc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tc)
+from b601_can import HOST, LIM, s16
+
 K = tc.K
 
 INERTIA = [0.08, 0.15, 0.06, 0.01, 0.005, 0.002]   # kg*m^2, guessed (link + reflected rotor)
@@ -95,17 +97,17 @@ class FakeBus(tc.Bus):
 
     def status(self, m, mode):
         i = m - 1
-        L = tc.LIM[i]
-        ident = (0x02 << 24) | (mode << 22) | (m << 8) | tc.HOST
-        data = struct.pack(">HHHH", tc.s16(self.p.q[i], L["p"]), tc.s16(self.p.v[i], L["v"]),
-                           tc.s16(0.0, L["t"]), 200)
+        L = LIM[i]
+        ident = (0x02 << 24) | (mode << 22) | (m << 8) | HOST
+        data = struct.pack(">HHHH", s16(self.p.q[i], L["p"]), s16(self.p.v[i], L["v"]),
+                           s16(0.0, L["t"]), 200)
         self.queue.append((ident, data))
 
     def send(self, cid, data):
         typ, m = cid >> 24, cid & 0xFF
         if typ == 0x01:
             i = m - 1
-            L = tc.LIM[i]
+            L = LIM[i]
             p, v, kp, kd = struct.unpack(">HHHH", data)
             cmd = (decode_signed(p, L["p"]), decode_signed(v, L["v"]),
                    kp / 65535 * L["kp"], kd / 65535 * L["kd"], decode_signed((cid >> 8) & 0xFFFF, L["t"]))
@@ -138,7 +140,6 @@ def simulate(plane, vel_ff, block_at=None, q_rest=None):
     plant = Plant(q_rest)
     ft = FakeTime(plant)
     tc.time = ft
-    tc.STATE["last_pos"].clear()
     bus = FakeBus(plant)
     traj, _ = tc.plan(q_rest, a)
     if block_at is not None:
@@ -155,11 +156,10 @@ def simulate(plane, vel_ff, block_at=None, q_rest=None):
     ft.hooks.append(record)
     try:
         worst, by_phase = tc.run(bus, traj, q_rest, a)
-        for m in reversed(bus.enabled):
-            bus.disable(m)
+        tc.disable_confirmed(bus)
         outcome = "completed"
     except tc.Abort as e:
-        tc.recover(bus, q_rest, str(e))
+        tc.recover(bus, q_rest, e, a.max_err_deg)
         by_phase, outcome = {}, f"aborted ({e}) -> recovered"
     return dict(outcome=outcome, by_phase=by_phase, tip_err=tip_err, final=list(plant.q), enabled=sorted(plant.enabled),
                 plant=plant, traj=traj, q_rest=q_rest)
@@ -181,7 +181,7 @@ if __name__ == "__main__":
         n0 = 1 + 1 + 100   # pre-enable zero-gain frame, first tick, 1 s gain ramp; then the trajectory
         seg = sent[n0:n0 + len(planned[m])]
         err = max(abs(x - y) for x, y in zip(seg, planned[m]))
-        lsb = tc.LIM[m - 1]["v"] / 32767
+        lsb = LIM[m - 1]["v"] / 32767
         print(f"J{m}: decoded v_des vs planned: max diff {err:.5f} rad/s (1 LSB = {lsb:.5f}); "
               f"peak {max(planned[m], key=abs):+.3f} rad/s; before/after trajectory all zero: "
               f"{all(v == 0.0 for v in sent[:n0] + sent[n0 + len(planned[m]):])}")

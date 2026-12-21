@@ -26,9 +26,10 @@ Control & safety:
     and tracked through an acceleration- and speed-limited Cartesian smoother + level-gripper IK.
   - If the hand leaves the frame, the arm decelerates smoothly and holds in place; after
     --clutch-timeout seconds out of view, the next steady hand re-anchors smoothly with no jump.
-  - Starts from rest (J1-J6 within 4 deg, run_mode 0). Any fault, reset announcement, missing
-    reply, tracking error > --max-err-deg (J1-J6), temp > 70 C, or Ctrl-C / 'q' smoothly freezes,
-    glides back to rest, fades torque on the stops, and disables. Never cuts torque in mid-air.
+  - Hand following defaults to simulation. --allow-hardware permits CAN. Without a web
+    preview this flag starts physical control immediately after startup checks.
+  - A normal quit requests a measured return to rest. If feedback fails, the controller
+    stops transmitting. Torque may persist and the operator must check the arm.
 """
 import argparse
 import dataclasses
@@ -39,7 +40,6 @@ import json
 import math
 import os
 import signal
-import socket
 import socketserver
 import struct
 import sys
@@ -50,28 +50,15 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import b601_kin as K  # noqa: E402
 
-CAN_EFF_FLAG, CAN_ERR_FLAG, CAN_EFF_MASK = 0x80000000, 0x20000000, 0x1FFFFFFF
-FRAME = struct.Struct("=IB3x8s")
-HOST = 0xFD
+from b601_can import Abort, Bus, DT, FeedbackFault, HOST, LIM, RATE, s16
+from b601_motion import disable_confirmed, record_status, recover_motion
+
+WEB_HOST = "127.0.0.1"
 ARM_IDS = [1, 2, 3, 4, 5, 6]
 ALL_IDS = [1, 2, 3, 4, 5, 6, 7]
-LIM = (
-    [dict(p=4 * math.pi, v=50.0, t=36.0, kp=5000.0, kd=100.0)] * 3
-    + [dict(p=4 * math.pi, v=33.0, t=14.0, kp=500.0, kd=5.0)] * 4
-)
 KP_ARM = [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]   # Seeed rebotarm_rs.yaml
 KD_ARM = [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
 FF_SCALE = [1.0, 0.95, 0.95, 0.885, 1.0, 1.0]     # Seeed gravity calibration 2026-07-17
-FAULTS = {
-    16: "under-voltage",
-    17: "over-current",
-    18: "over-temperature",
-    19: "encoder fault",
-    20: "stall/overload",
-    21: "uncalibrated",
-}
-RATE = 100.0
-DT = 1.0 / RATE
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -87,13 +74,6 @@ HAND_EDGES = (
     (9, 13), (13, 14), (14, 15), (15, 16),
     (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
 )
-
-STATE = {"last_pos": {}}  # most recent measured position per motor, for recovery
-
-
-class Abort(Exception):
-    pass
-
 
 def clamp(x, lo, hi):
     return lo if x < lo else (hi if x > hi else x)
@@ -117,15 +97,16 @@ class HandObs:
     v: float              # palm center y in image [0..1] (top -> bottom)
     scale: float          # pose-invariant apparent palm scale (> 0; larger = closer to camera)
     openness: float       # 0.0 = closed fist, 1.0 = open palm (continuous)
-    roll: float           # palm roll angle in image plane (rad, 2D fallback)
+    roll: float           # angle of the index-minus-pinky axis in image plane (rad)
     palm_rot: tuple = None  # 3x3 orthonormal palm basis in camera frame (from 3D world landmarks)
     handedness: str = ""
     score: float = 1.0
+    has_metric_scale: bool = True  # projected palm size divided by its 3D size
 
 
 def _vnorm(v):
     n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-    return (v[0] / n, v[1] / n, v[2] / n) if n > 1e-6 else None
+    return (v[0] / n, v[1] / n, v[2] / n) if math.isfinite(n) and n > 1e-6 else None
 
 
 def _vcross(a, b):
@@ -241,37 +222,33 @@ def map_hand_to_wrist_pyr(obs, anchor, mode, mirror=False, scale=1.0, relative=F
       +yaw_j5   -> J5 left     (rotation around +Z)
       +roll_j6  -> J6 CCW +X   (rotation around -X)
     Mirror reflection across Y=0 preserves pitch and flips yaw & roll.
+    Returns None while the required 3D palm frame or relative reference is unavailable.
     """
-    if obs.palm_rot is not None:
-        M = _cam_to_robot_mat(mode)
-        R_curr = _mat3_mul(M, obs.palm_rot)
-        if zero_R is not None:
-            R = _mat3_mul_T(R_curr, zero_R)
-        elif relative and anchor is not None and anchor.palm_rot is not None:
-            R_anc = _mat3_mul(M, anchor.palm_rot)
-            R = _mat3_mul_T(R_curr, R_anc)
-        else:
-            R = R_curr
-        yaw = math.asin(clamp(R[1][0], -1.0, 1.0))
-        if abs(R[1][0]) < 0.985:
-            pitch = math.atan2(R[2][0], R[0][0])
-            roll = math.atan2(R[1][2], R[1][1])
-        else:
-            wx, wy, _ = _log_so3(R)
-            pitch, roll = -wy, -wx
-        d_pitch = pitch * scale
-        d_yaw = (-yaw if mirror else yaw) * scale
-        d_roll = (-roll if mirror else roll) * scale
-        return (d_pitch, d_yaw, d_roll)
+    if obs.palm_rot is None:
+        return None
 
-    # 2D fallback when 3D world landmarks are unavailable
-    ref_roll = anchor.roll if (relative and anchor is not None) else 0.0
-    d_img = wrap_pi(obs.roll - ref_roll)
-    if mode == "pov":
-        return (0.0, 0.0, -d_img * scale)
-    # In forearm-aligned upright external view, image-plane tilt maps to J5 yaw
-    d_yaw = (-d_img if mirror else d_img) * scale
-    return (0.0, d_yaw, 0.0)
+    M = _cam_to_robot_mat(mode)
+    R_curr = _mat3_mul(M, obs.palm_rot)
+    if zero_R is not None:
+        R = _mat3_mul_T(R_curr, zero_R)
+    elif relative:
+        if anchor is None or anchor.palm_rot is None:
+            return None
+        R_anc = _mat3_mul(M, anchor.palm_rot)
+        R = _mat3_mul_T(R_curr, R_anc)
+    else:
+        R = R_curr
+    yaw = math.asin(clamp(R[1][0], -1.0, 1.0))
+    if abs(R[1][0]) < 0.985:
+        pitch = math.atan2(R[2][0], R[0][0])
+        roll = math.atan2(R[1][2], R[1][1])
+    else:
+        wx, wy, _ = _log_so3(R)
+        pitch, roll = -wy, -wx
+    d_pitch = pitch * scale
+    d_yaw = (-yaw if mirror else yaw) * scale
+    d_roll = (-roll if mirror else roll) * scale
+    return (d_pitch, d_yaw, d_roll)
 
 
 def wrist_level_hints(wrist_deg, mode="external", mirror=True, tol=5.0):
@@ -328,9 +305,12 @@ def extract_hand_obs(landmarks, world_landmarks, aspect_ratio, timestamp, handed
     # the hand foreshortens at most one of them.
     l2 = _dist2(landmarks[0], landmarks[9], aspect_ratio)
     w2 = _dist2(landmarks[5], landmarks[17], aspect_ratio)
+    has_metric_scale = False
     if world_landmarks and len(world_landmarks) == 21:
-        l3 = max(_dist3(world_landmarks[0], world_landmarks[9]), 1e-3)
-        w3 = max(_dist3(world_landmarks[5], world_landmarks[17]), 1e-3)
+        l3 = _dist3(world_landmarks[0], world_landmarks[9])
+        w3 = _dist3(world_landmarks[5], world_landmarks[17])
+        has_metric_scale = all(math.isfinite(d) and d >= 1e-3 for d in (l3, w3))
+    if has_metric_scale:
         scale = max(l2 / l3, w2 / w3, 1e-4)
         pts = world_landmarks
         dist = _dist3
@@ -365,11 +345,12 @@ def extract_hand_obs(landmarks, world_landmarks, aspect_ratio, timestamp, handed
     thumb_open = clamp((r_thumb - 0.85) / (1.45 - 0.85), 0.0, 1.0)
     openness = clamp(0.85 * (sum(finger_scores) / 4.0) + 0.15 * thumb_open, 0.0, 1.0)
 
-    # Palm roll in image plane (2D fallback) + full 3D anatomical palm rotation matrix
+    # Image-plane palm angle and full 3D anatomical palm rotation matrix
     roll = math.atan2(landmarks[5].y - landmarks[17].y, (landmarks[5].x - landmarks[17].x) * aspect_ratio)
     palm_rot = _palm_rot_cam(world_landmarks, handedness=handedness)
     return HandObs(timestamp=timestamp, u=u, v=v, scale=scale, openness=openness,
-                   roll=roll, palm_rot=palm_rot, handedness=handedness, score=score)
+                   roll=roll, palm_rot=palm_rot, handedness=handedness, score=score,
+                   has_metric_scale=has_metric_scale)
 
 
 def map_hand_to_delta(obs, anchor, mode, scale_x, scale_y, scale_z, mirror=False):
@@ -387,7 +368,9 @@ def map_hand_to_delta(obs, anchor, mode, scale_x, scale_y, scale_z, mirror=False
     """
     du = obs.u - anchor.u
     dv = obs.v - anchor.v
-    ratio = clamp(obs.scale / max(anchor.scale, 1e-5), 0.35, 2.8)
+    ratio = 1.0
+    if obs.has_metric_scale and anchor.has_metric_scale:
+        ratio = clamp(obs.scale / max(anchor.scale, 1e-5), 0.35, 2.8)
     d_roll_img = wrap_pi(obs.roll - anchor.roll)
 
     if mode == "pov":
@@ -485,9 +468,10 @@ class ArmControl:
     controls the physical B601-RS robot on CAN (connect, enable, lift, gently ramp to hand;
     disarm smoothly back to rest, disable, and release CAN).
     """
-    def __init__(self, start_armed=False, wrist_enabled=True):
+    def __init__(self, start_armed=False, wrist_enabled=True, *, allow_hardware=False):
         self._lock = threading.Lock()
-        self._arm = bool(start_armed)
+        self._allow_hardware = bool(allow_hardware)
+        self._arm = self._allow_hardware and bool(start_armed)
         self._disarm = False
         self._reanchor = False
         self._zero_wrist = False
@@ -497,16 +481,26 @@ class ArmControl:
         self.armed = False
         self.wrist_enabled = bool(wrist_enabled)
 
+    @property
+    def allow_hardware(self):
+        return self._allow_hardware
+
+    def inhibit_hardware(self):
+        """Latch a drive fault for this session, including any pending request."""
+        with self._lock:
+            self._allow_hardware = False
+            self._arm = self._disarm = False
+
     def request_arm(self):
         with self._lock:
-            if not self.armed:
+            if self.allow_hardware and not self.armed:
                 self._arm = True
                 self._disarm = False
 
     def request_disarm(self):
         with self._lock:
             self._arm = False
-            if self.armed:
+            if self.allow_hardware and self.armed:
                 self._disarm = True
 
     def toggle_pause(self):
@@ -546,7 +540,7 @@ class ArmControl:
 
     def consume_arm(self):
         with self._lock:
-            v = self._arm
+            v = self.allow_hardware and self._arm
             self._arm = False
             return v
 
@@ -670,9 +664,9 @@ class TutorialGuide:
         steps.append((
             "clutch_safety",
             "Clutch Hold & Arming Safety",
-            "Drop your hand out of view for a second: notice the arm smoothly brakes and holds without jumping. "
-            "When ready for hardware: clamp the base, clear 1 m, run ./scripts/can-up.sh, keep a hand on the 48 V switch, "
-            "click ARM (gentle ramp to hand), and DISARM (smooth return to rest).",
+            "Move your hand out of view for a second and watch the simulated arm hold. "
+            "Hardware controls require --allow-hardware. DISARM requests a monitored return to rest. "
+            "If feedback fails, the motors may remain energized.",
         ))
         return steps
 
@@ -910,7 +904,8 @@ class GestureFollower:
         self.anchor = None
         self.anchor_tip = list(ws.ready_tip)
         self.anchor_pyr = [0.0, 0.0, 0.0]
-        self.anchor_handedness = ""
+        self.wrist_reference = None
+        self.last_palm_obs = None
         self.wrist_zero_R = None         # optional calibrated neutral hand pose (3x3 in robot wrist frame)
         self.wrist_relative = (a.anchor_mode == "relative")
         self.force_relative_next = False
@@ -941,8 +936,6 @@ class GestureFollower:
 
     def request_reanchor(self):
         self.anchor = None
-        self.anchor_handedness = ""
-        self.pyr_unwrapped = [None, None, None]
         self.seen_since = None
         self.force_relative_next = True
         self.state = "waiting"
@@ -962,8 +955,9 @@ class GestureFollower:
         return True
 
     def reset_wrist_zero(self):
-        """Clear custom wrist calibration and return to default upright/horizontal neutral."""
+        """Restore the default wrist reference for the selected anchor mode."""
         self.wrist_zero_R = None
+        self.wrist_reference = None
         self.pyr_unwrapped = [None, None, None]
 
     def start_engage_ramp(self, now):
@@ -985,27 +979,31 @@ class GestureFollower:
         return K.tip([q_gl[0], q_gl[1], q_gl[2], q4, pyr_goal[1], pyr_goal[2]])
 
     def _stabilize_obs_handedness(self, obs):
-        """Prevent transient MediaPipe Left/Right label flips during deep forearm twists."""
-        if (
-            self.anchor_handedness
-            and obs.handedness
-            and obs.handedness != self.anchor_handedness
-            and obs.palm_rot is not None
-        ):
-            return dataclasses.replace(
-                obs,
-                palm_rot=_flip_palm_handedness(obs.palm_rot),
-                handedness=self.anchor_handedness,
+        """Resolve label changes against the last trustworthy anatomical frame."""
+        previous = self.last_palm_obs
+        if previous is not None and obs.handedness != previous.handedness:
+            # Label inversion negates both lateral and back axes. The forward axis
+            # is shared, so the two dot products determine the nearer rotation.
+            agreement = sum(
+                obs.palm_rot[i][j] * previous.palm_rot[i][j]
+                for i in range(3) for j in (1, 2)
             )
+            if agreement < 0.0:
+                obs = dataclasses.replace(
+                    obs, palm_rot=_flip_palm_handedness(obs.palm_rot), handedness=previous.handedness,
+                )
+        self.last_palm_obs = obs
         return obs
 
     def _update_goal_from_obs(self, obs, dt_obs):
         a = self.a
-        obs = self._stabilize_obs_handedness(obs)
+        if obs.has_metric_scale and not self.anchor.has_metric_scale:
+            self.anchor = dataclasses.replace(self.anchor, scale=obs.scale, has_metric_scale=True)
         (dx, dy, dz), _ = map_hand_to_delta(
             obs, self.anchor, a.mode, a.scale_x, a.scale_y, a.scale_z, mirror=a.mirror
         )
-        fdx = self.f_xyz[0].update(dx, dt_obs)
+        # Normalized image size and metric palm scale have different units.
+        fdx = self.f_xyz[0].update(dx, dt_obs) if obs.has_metric_scale else self.f_xyz[0].x
         fdy = self.f_xyz[1].update(dy, dt_obs)
         fdz = self.f_xyz[2].update(dz, dt_obs)
         self.p_goal = self.ws.clamp_tip([
@@ -1017,8 +1015,16 @@ class GestureFollower:
         self.q7_goal = a.gripper_closed_rad + self.last_openness * (
             a.gripper_open_rad - a.gripper_closed_rad
         )
+        # Keep the last filtered 3D wrist target while the palm frame is absent.
+        if obs.palm_rot is None:
+            return
+        obs = self._stabilize_obs_handedness(obs)
+        if self.wrist_relative and self.wrist_reference is None:
+            self.wrist_reference = obs
+            if self.wrist_zero_R is None:
+                self.anchor_pyr = list(self.pyr_cmd)
         dpyr = map_hand_to_wrist_pyr(
-            obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale,
+            obs, self.wrist_reference, a.mode, mirror=a.mirror, scale=a.wrist_scale,
             relative=self.wrist_relative, zero_R=self.wrist_zero_R,
         )
         # Unwrap continuously relative to previous sample to prevent ±180° wrap-around whips
@@ -1028,6 +1034,7 @@ class GestureFollower:
             prev = self.pyr_unwrapped[i]
             if prev is None:
                 unwrapped = raw
+                self.f_pyr[i].reset(raw)
             else:
                 unwrapped = prev + wrap_pi(raw - prev)
             self.pyr_unwrapped[i] = unwrapped
@@ -1111,25 +1118,27 @@ class GestureFollower:
             self.w_cmd[i] += dw
             pyr_next[i] = clamp(self.pyr_cmd[i] + self.w_cmd[i] * DT, *self.WRIST_LIMITS[i])
 
-        q4_target = clamp(q_lvl[1] - q_lvl[2] + pyr_next[0], -1.48, 1.48)
-        q_cand = [q_lvl[0], q_lvl[1], q_lvl[2], q4_target, pyr_next[1], pyr_next[2]]
-
-        # Joint-speed cap (J1-J3: max_joint_speed; J4 couples to J2-J3 + wrist pitch; J5-J6: max_wrist_speed)
+        # Compose J4 with the rate-limited J2/J3 angles that will be sent,
+        # and cap J4's full motion including its leveling contribution.
         max_dq_arm = a.max_joint_speed * speed_scale * DT
-        max_dw_tick = max_w * DT
-        dq_caps = (max_dq_arm, max_dq_arm, max_dq_arm, max_dw_tick + 2.0 * max_dq_arm, max_dw_tick, max_dw_tick)
-        q_next = [
-            self.q_cmd[i] + clamp(q_cand[i] - self.q_cmd[i], -dq_caps[i], dq_caps[i])
-            for i in range(6)
+        q_arm = [
+            self.q_cmd[i] + clamp(q_lvl[i] - self.q_cmd[i], -max_dq_arm, max_dq_arm)
+            for i in range(3)
         ]
+        level_pitch = q_arm[1] - q_arm[2]
+        max_dw_tick = max_w * DT
+
+        def with_wrist(pyr):
+            q_wrist = [clamp(level_pitch + pyr[0], -1.48, 1.48), pyr[1], pyr[2]]
+            return q_arm + [
+                q + clamp(target - q, -max_dw_tick, max_dw_tick)
+                for q, target in zip(self.q_cmd[3:], q_wrist)
+            ]
+
+        q_next = with_wrist(pyr_next)
         # If wrist pitch near floor violates tip_z or joint limits, gracefully hold current wrist
         if ik_err < 1e-3 and not self.ws.is_safe_q(q_next):
-            q4_safe = clamp(q_lvl[1] - q_lvl[2] + self.pyr_cmd[0], -1.48, 1.48)
-            q_fb = [q_lvl[0], q_lvl[1], q_lvl[2], q4_safe, self.pyr_cmd[1], self.pyr_cmd[2]]
-            q_next = [
-                self.q_cmd[i] + clamp(q_fb[i] - self.q_cmd[i], -dq_caps[i], dq_caps[i])
-                for i in range(6)
-            ]
+            q_next = with_wrist(self.pyr_cmd)
             self.w_cmd = [0.0, 0.0, 0.0]
 
         if ik_err < 1e-3 and self.ws.is_safe_q(q_next):
@@ -1176,35 +1185,29 @@ class GestureFollower:
                 elif (now - self.seen_since) >= a.anchor_hold:
                     use_relative = self.force_relative_next or (a.anchor_mode == "relative")
                     self.force_relative_next = False
-                    self.anchor_handedness = obs.handedness or ""
+                    self.wrist_reference = None
+                    self.anchor_pyr = [0.0, 0.0, 0.0]
+                    self.pyr_unwrapped = [None, None, None]
+                    self.pyr_goal = list(self.pyr_cmd)
                     if use_relative:
                         self.anchor = obs
                         self.anchor_tip = list(self.p_cmd)
-                        self.anchor_pyr = list(self.pyr_cmd) if self.wrist_relative else [0.0, 0.0, 0.0]
                     else:
                         # Center mode: image center (0.5, 0.5) maps to ready_tip; depth anchors to
                         # hand on acquire; wrist orientation is absolute against neutral hand pose.
                         self.anchor = HandObs(
                             obs.timestamp, u=0.5, v=0.5, scale=obs.scale, openness=0.0,
-                            roll=0.0, palm_rot=obs.palm_rot, handedness=self.anchor_handedness,
+                            roll=0.0, has_metric_scale=obs.has_metric_scale,
                         )
                         self.anchor_tip = list(self.ws.ready_tip)
-                        self.anchor_pyr = [0.0, 0.0, 0.0]
 
                     (dx0, dy0, dz0), _ = map_hand_to_delta(
                         obs, self.anchor, a.mode, a.scale_x, a.scale_y, a.scale_z, mirror=a.mirror
-                    )
-                    dpyr0 = map_hand_to_wrist_pyr(
-                        obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale,
-                        relative=self.wrist_relative, zero_R=self.wrist_zero_R,
                     )
                     self.f_xyz[0].reset(dx0)
                     self.f_xyz[1].reset(dy0)
                     self.f_xyz[2].reset(dz0)
                     self.f_open.reset(obs.openness)
-                    for i in range(3):
-                        self.pyr_unwrapped[i] = dpyr0[i]
-                        self.f_pyr[i].reset(dpyr0[i])
                     self.last_obs_ts = obs.timestamp
                     self._update_goal_from_obs(obs, 0.033)
                     self.start_engage_ramp(now)
@@ -1220,8 +1223,6 @@ class GestureFollower:
             if self.anchor is not None:
                 if a.clutch_timeout > 0 and self.last_seen_t is not None and (now - self.last_seen_t) >= a.clutch_timeout:
                     self.anchor = None
-                    self.anchor_handedness = ""
-                    self.pyr_unwrapped = [None, None, None]
                     self.ramp_t0 = None
                     hold_state = "waiting"
                 else:
@@ -1419,6 +1420,9 @@ def select_camera_mode(cam_arg, res_spec, width_arg, height_arg, target_fps):
 
 class WebPreviewServer:
     """Zero-dependency MJPEG HTTP preview + unified always-on Sim & Real-Robot Arm/Disarm UI."""
+    _HARDWARE_CONTROLS = b"""  <span class="stat"><span id="hw-dot" class="dot"></span>can0: <b id="hw-txt">disarmed</b></span>
+  <button id="btn-arm" disabled onclick="cmd('arm')">ARM</button>
+  <button id="btn-disarm" disabled onclick="cmd('disarm')" style="display:none">DISARM (Return to Rest)</button>"""
     _INDEX_HTML = b"""<!doctype html>
 <html><head><meta charset="utf-8"><title>B601-RS Hand Follow</title>
 <style>
@@ -1426,7 +1430,7 @@ class WebPreviewServer:
   .bar{width:100%;box-sizing:border-box;padding:10px 16px;background:#1b1f26;border-bottom:1px solid #2b313c;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}
   .stat{display:inline-flex;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:13px;color:#cbd5e1;padding:0 6px}
   .dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:#64748b}
-  .dot.sim{background:#38bdf8} .dot.armed{background:#4ade80} .dot.transition{background:#fbbf24}
+  .dot.sim{background:#38bdf8} .dot.armed{background:#4ade80} .dot.transition{background:#fbbf24} .dot.faulted{background:#f87171}
   button{border:0;border-radius:6px;padding:7px 14px;font-weight:700;font-size:13px;cursor:pointer;color:#fff}
   button:disabled{opacity:.38;cursor:not-allowed}
   #btn-arm{background:#16a34a} #btn-disarm{background:#d97706}
@@ -1446,9 +1450,7 @@ class WebPreviewServer:
 </style></head><body>
 <div class="bar">
   <span class="stat"><span id="sim-dot" class="dot sim"></span>Sim: <b id="sim-txt">starting</b></span>
-  <span class="stat"><span id="hw-dot" class="dot"></span>can0: <b id="hw-txt">disarmed</b></span>
-  <button id="btn-arm" onclick="cmd('arm')">ARM</button>
-  <button id="btn-disarm" onclick="cmd('disarm')" style="display:none">DISARM (Return to Rest)</button>
+  <!-- HARDWARE_CONTROLS -->
   <button id="btn-pause" onclick="cmd('pause')">Pause Sim</button>
   <button id="btn-wrist" onclick="cmd('wrist')">Wrist: ON</button>
   <button id="btn-zero-wrist" style="background:#4f46e5" onclick="cmd('wrist/zero')">Set Level Wrist</button>
@@ -1472,7 +1474,7 @@ class WebPreviewServer:
 </div>
 <img src="/stream.mjpg"/>
 <script>
-async function cmd(action){ await fetch('/api/' + action, {method:'POST'}); poll(); }
+async function cmd(action){ await fetch('/api/' + action, {method:'POST', headers:{'X-Arm-Control':'1'}}); poll(); }
 async function poll(){
   try{
     const r = await fetch('/api/status'); const s = await r.json();
@@ -1480,13 +1482,20 @@ async function poll(){
     const realSt = (s.real_state || 'disarmed').toLowerCase();
     document.getElementById('sim-txt').textContent = simSt;
     document.getElementById('sim-dot').className = 'dot ' + (simSt === 'paused' ? 'transition' : 'sim');
-    const trans = ['connecting','stiffening','lifting','ramping','disarming','releasing'].includes(realSt);
-    document.getElementById('hw-txt').textContent = realSt;
-    document.getElementById('hw-dot').className = 'dot ' + (realSt === 'disarmed' ? '' : (trans ? 'transition' : 'armed'));
-    const isDisarmed = (realSt === 'disarmed');
-    document.getElementById('btn-arm').style.display = isDisarmed ? 'inline-block' : 'none';
-    document.getElementById('btn-disarm').style.display = isDisarmed ? 'none' : 'inline-block';
-    document.getElementById('btn-disarm').disabled = (realSt === 'disarming' || realSt === 'releasing');
+    if (document.getElementById('btn-arm')) {
+      const trans = ['connecting','stiffening','lifting','ramping','disarming','releasing'].includes(realSt);
+      document.getElementById('hw-txt').textContent = realSt;
+      const isDisarmed = realSt === 'disarmed';
+      const isFaulted = realSt === 'faulted';
+      const hwClass = isFaulted ? 'faulted' : trans ? 'transition' : isDisarmed ? '' : 'armed';
+      document.getElementById('hw-dot').className = 'dot ' + hwClass;
+      const arm = document.getElementById('btn-arm');
+      const disarm = document.getElementById('btn-disarm');
+      arm.style.display = isDisarmed || isFaulted ? 'inline-block' : 'none';
+      arm.disabled = !isDisarmed;
+      disarm.style.display = isDisarmed ? 'none' : 'inline-block';
+      disarm.disabled = isDisarmed || isFaulted || realSt === 'disarming' || realSt === 'releasing';
+    }
     document.getElementById('btn-pause').textContent = s.paused ? 'Resume Sim' : 'Pause Sim';
     document.getElementById('btn-wrist').textContent = s.wrist_enabled ? 'Wrist: ON' : 'Wrist: OFF';
     const errEl = document.getElementById('err');
@@ -1516,6 +1525,7 @@ setInterval(poll, 250); poll();
     def __init__(self, port, ctrl=None, status_cb=None, tutorial=None):
         self.port = port
         self.ctrl = ctrl
+        self.show_hardware = ctrl is not None and ctrl.allow_hardware
         self.status_cb = status_cb
         self.tutorial = tutorial
         self._lock = threading.Lock()
@@ -1525,6 +1535,10 @@ setInterval(poll, 250); poll();
         self._server = None
         self._thread = None
         self._stopped = threading.Event()
+
+    @property
+    def allow_hardware(self):
+        return self.ctrl is not None and self.ctrl.allow_hardware
 
     def update(self, jpeg_bytes):
         with self._cond:
@@ -1549,6 +1563,14 @@ setInterval(poll, 250); poll();
                 self.wfile.write(body)
 
             def do_POST(self):
+                # The UI sends this header with same-origin fetch. A cross-site form
+                # cannot add it, and the server grants no cross-origin preflight.
+                if self.headers.get("X-Arm-Control") != "1":
+                    self._send_json({"ok": False, "error": "use the local preview controls"}, 403)
+                    return
+                if self.path in ("/api/arm", "/api/disarm") and not parent.allow_hardware:
+                    self._send_json({"ok": False, "error": "hardware controls are disabled"}, 403)
+                    return
                 if parent.ctrl is None:
                     self._send_json({"ok": False}, 503)
                     return
@@ -1581,7 +1603,8 @@ setInterval(poll, 250); poll();
 
             def do_GET(self):
                 if self.path == "/" or self.path == "/index.html":
-                    body = parent._INDEX_HTML
+                    controls = parent._HARDWARE_CONTROLS if parent.show_hardware else b""
+                    body = parent._INDEX_HTML.replace(b"<!-- HARDWARE_CONTROLS -->", controls)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -1640,7 +1663,7 @@ setInterval(poll, 250); poll();
             daemon_threads = True
             allow_reuse_address = True
 
-        self._server = ThreadingHTTP(("0.0.0.0", self.port), Handler)
+        self._server = ThreadingHTTP((WEB_HOST, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
@@ -1964,128 +1987,6 @@ class VisionThread:
 
 # ---------------------------------------------------------------- CAN / MIT
 
-def s16(x, xmax):
-    return int(round(clamp(x, -xmax, xmax) / xmax * 32767)) + 32767
-
-
-def u16(x, xmax):
-    return int(round(clamp(x, 0.0, xmax) / xmax * 65535))
-
-
-class Bus:
-    def __init__(self, iface, active_ids, kp_list, kd_list):
-        self.active_ids = list(active_ids)
-        self.kp = list(kp_list)
-        self.kd = list(kd_list)
-        self.s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
-        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
-        self.s.bind((iface,))
-        self.enabled = []
-
-    def send(self, cid, data):
-        self.s.send(FRAME.pack(CAN_EFF_FLAG | cid, 8, data))
-
-    def collect(self, want_type, motors, timeout):
-        """Gather one frame of want_type from each motor in motors. Returns {motor: (ident, data)}."""
-        got = {}
-        deadline = time.monotonic() + timeout
-        while len(got) < len(motors) and (left := deadline - time.monotonic()) > 0:
-            self.s.settimeout(left)
-            try:
-                rid, _, data = FRAME.unpack(self.s.recv(16))
-            except socket.timeout:
-                break
-            if rid & CAN_ERR_FLAG or not rid & CAN_EFF_FLAG:
-                continue
-            ident = rid & CAN_EFF_MASK
-            ctype = ident >> 24
-            m = (ident >> 8) & 0xFF
-            if ctype == 0x00 and (ident & 0xFF) == 0xFE:
-                raise Abort(f"unexpected motor reset announcement (ID 0x{m:02X})")
-            if ctype == 0x15 and m in motors:
-                fault, warn = struct.unpack("<II", data)
-                raise Abort(f"J{m} fault report: fault 0x{fault:08X} warning 0x{warn:08X}")
-            if ctype == want_type and m in motors:
-                got[m] = (ident, data)
-        return got
-
-    def read_param(self, m, index, kind):
-        for _ in range(3):
-            self.send((0x11 << 24) | (HOST << 8) | m, struct.pack("<H6x", index))
-            r = self.collect(0x11, [m], 0.05).get(m)
-            if r and struct.unpack_from("<H", r[1])[0] == index:
-                if (r[0] >> 16) & 0xFF:
-                    raise Abort(f"J{m} rejected read of 0x{index:04X}")
-                if kind == "f32":
-                    return struct.unpack_from("<f", r[1], 4)[0]
-                if kind == "u32":
-                    return struct.unpack_from("<I", r[1], 4)[0]
-                return r[1][4]
-        raise Abort(f"J{m}: no reply reading 0x{index:04X}")
-
-    @staticmethod
-    def decode(m, ident, data):
-        bad = [n for b, n in FAULTS.items() if ident >> b & 1]
-        if bad:
-            raise Abort(f"J{m}: fault bits {', '.join(bad)}")
-        L = LIM[m - 1]
-        p, _, t, temp = struct.unpack(">HHHH", data)
-        return dict(
-            mode=(ident >> 22) & 3,
-            pos=(p - 32767) / 32767 * L["p"],
-            tau=(t - 32767) / 32767 * L["t"],
-            temp=temp / 10.0,
-        )
-
-    def send_mit(self, m, q, kp_scale, ff, v=0.0):
-        i = m - 1
-        L = LIM[i]
-        cid = (0x01 << 24) | (s16(ff, L["t"]) << 8) | m
-        self.send(
-            cid,
-            struct.pack(
-                ">HHHH",
-                s16(q, L["p"]),
-                s16(v, L["v"]),
-                u16(self.kp[i] * kp_scale, L["kp"]),
-                u16(self.kd[i] * kp_scale, L["kd"]),
-            ),
-        )
-
-    def mit_all(self, q_des, kp_scale, ff, v_des=None, motors=None):
-        """One control tick: command every motor, collect every status. Returns {m: status}."""
-        motors = self.active_ids if motors is None else motors
-        for m in motors:
-            i = m - 1
-            self.send_mit(m, q_des[i], kp_scale, ff[i], v_des[i] if v_des else 0.0)
-        got = self.collect(0x02, motors, 0.012)
-        missing = [m for m in motors if m not in got]
-        if missing:
-            raise Abort(f"no status reply from {', '.join(f'J{m}' for m in missing)}")
-        return {m: self.decode(m, *got[m]) for m in motors}
-
-    def enable(self, m):
-        self.send((0x03 << 24) | (HOST << 8) | m, bytes(8))
-        self.enabled.append(m)
-        r = self.collect(0x02, [m], 0.05).get(m)
-        if r is None:
-            raise Abort(f"J{m}: no reply to enable")
-        return self.decode(m, *r)
-
-    def disable(self, m):
-        self.send((0x04 << 24) | (HOST << 8) | m, bytes(8))
-        r = self.collect(0x02, [m], 0.05).get(m)
-        return None if r is None else (r[0] >> 22) & 3
-
-    def close(self):
-        if hasattr(self, "s") and self.s is not None:
-            try:
-                self.s.close()
-            except OSError:
-                pass
-            self.s = None
-
-
 def connect_real_bus(iface, active_ids, kp_list, kd_list, use_gripper):
     """Open SocketCAN on iface and verify rest pose & MIT run_mode before arming the real robot."""
     bus = None
@@ -2234,14 +2135,10 @@ def plan_line(q_from, p_from, p_to, dur, delta_from, delta_to, ff_in, q7_from, q
 
 
 def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=True, on_status=None):
-    """Run live hand-following (sim-only OR hardware with live virtual preview + Arm/Disarm gate).
+    """Run the local preview, the physics simulation or an opted-in physical arm.
 
-    - Sim-only (ctrl.is_hardware == False): simulated arm starts live immediately with Pause/Reset
-      controls (no fake Arm gate).
-    - Hardware (ctrl.is_hardware == True): starts with physical robot DISARMED while a live virtual
-      preview follower runs continuously so the ghost preview arm follows your hand before the real
-      robot ever energizes. Clicking ARM REAL ROBOT lifts and gently ramps (--engage-s) into the
-      detected hand pose; DISARM REAL ROBOT glides safely back to rest and resumes live preview.
+    The browser controllers use run_unified instead. A physical CLI session
+    requests arming on startup and enters the same monitored return on quit.
     """
     stop = {"flag": False}
 
@@ -2252,9 +2149,13 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
     except ValueError:
         pass  # non-main thread (e.g. unit test)
 
-    is_hw = (bus is not None and type(bus) is Bus)
+    if bus is not None:
+        bus.last_pos = {}
+    is_hw = isinstance(bus, Bus) and bus.s is not None
+    if is_hw and (simulation_only(a) or not a.allow_hardware or (ctrl and not ctrl.allow_hardware)):
+        raise Abort("physical control requires --allow-hardware without simulation flags")
     if ctrl is None:
-        ctrl = ArmControl(start_armed=start_armed, wrist_enabled=not a.no_wrist)
+        ctrl = ArmControl(start_armed=start_armed, wrist_enabled=not a.no_wrist, allow_hardware=is_hw)
     elif start_armed and is_hw:
         ctrl.request_arm()
 
@@ -2276,12 +2177,12 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
                       preview_q6=None, preview_q7=None, preview_state=""):
         if status_box is not None:
             actual_q6 = (
-                [STATE["last_pos"].get(m, q6[m - 1]) for m in ARM_IDS]
+                [bus.last_pos.get(m, q6[m - 1]) for m in ARM_IDS]
                 if (bus is not None and (ctrl.armed or not is_hw))
                 else list(q6)
             )
             actual_q7 = (
-                STATE["last_pos"].get(7, q7)
+                bus.last_pos.get(7, q7)
                 if (bus is not None and (ctrl.armed or not is_hw) and use_gripper)
                 else q7
             )
@@ -2299,21 +2200,13 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
             if on_status is not None:
                 on_status(status_box)
 
-    def tick(q_des, kp_scale, ff_scale, v_des=None, check_err=True):
+    def tick(q_des, kp_scale, ff_scale, v_des=None, returning=False):
         nonlocal t_next
         if bus is not None:
             st = bus.mit_all(q_des, kp_scale, ff_for(q_des[:6], ff_scale, n_mot), v_des)
-            for m, s in st.items():
-                STATE["last_pos"][m] = s["pos"]
-                if s["temp"] > 70.0:
-                    raise Abort(f"J{m} temperature {s['temp']:.0f} C")
-                if s["mode"] != 2:
-                    raise Abort(f"J{m} left run mode (mode {s['mode']})")
-                if m <= 6:
-                    e = s["pos"] - q_des[m - 1]
-                    worst[m - 1] = max(worst[m - 1], abs(e))
-                    if check_err and abs(e) > max_err:
-                        raise Abort(f"J{m} tracking error {math.degrees(e):+.2f} deg")
+            record_status(bus, st, q_des, max_err, returning=returning)
+            for m in ARM_IDS:
+                worst[m - 1] = max(worst[m - 1], abs(bus.last_pos[m] - q_des[m - 1]))
         t_next += DT
         now = time.monotonic()
         if now - t_next > 2 * DT:
@@ -2327,7 +2220,7 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
             for _ in range(int(0.3 * RATE)):
                 q_des = q_cur + ([q7_cur] if use_gripper else [])
                 update_status("disarming", q_cur, q7_cur, last_openness)
-                tick(q_des, 1.0, 1.0, check_err=False)
+                tick(q_des, 1.0, 1.0, returning=True)
             dist = max(abs(q_cur[i] - q_rest[i]) for i in range(6))
             n_ret = int(max(a.move_s, dist / 0.18) * RATE)
             for k in range(1, n_ret + 1):
@@ -2337,17 +2230,13 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
                 ffs = min(1.0, (1.0 - s) / 0.1)
                 q_des = q6 + ([q7] if use_gripper else [])
                 update_status("disarming", q6, q7, 0.0)
-                tick(q_des, 1.0, ffs, check_err=False)
+                tick(q_des, 1.0, ffs, returning=True)
             n_fade = int(1.0 * RATE)
             q_end = list(q_rest[:6]) + ([a.gripper_closed_rad] if use_gripper else [])
             for k in range(n_fade, -1, -1):
                 update_status("releasing", q_rest[:6], a.gripper_closed_rad, 0.0)
-                tick(q_end, k / n_fade, 0.0, check_err=False)
-            for m in reversed(list(bus.enabled)):
-                mode = bus.disable(m)
-                if mode != 0:
-                    print(f"  WARNING: J{m} did not confirm disable")
-            bus.enabled.clear()
+                tick(q_end, k / n_fade, 0.0, returning=True)
+            disable_confirmed(bus)
             print(f"  J1-J{n_mot} disabled at rest")
         ctrl.armed = False
         ctrl.clear_disarm()
@@ -2364,12 +2253,13 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
             t_next = time.monotonic()
             return list(q_ready_nom), a.gripper_closed_rad, False
 
+        bus.last_pos = {}
         for m in active_ids:
             bus.send_mit(m, q_start_vec[m - 1], 0.0, 0.0)
             bus.collect(0x02, [m], 0.02)
             st = bus.enable(m)
             if abs(st["pos"] - q_start_vec[m - 1]) > math.radians(1.0):
-                raise Abort(
+                raise FeedbackFault(
                     f"J{m}: motor reports {math.degrees(st['pos']):+.2f} deg, "
                     f"mechPos was {math.degrees(q_start_vec[m - 1]):+.2f} deg"
                 )
@@ -2492,7 +2382,7 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
         ctrl.clear_disarm()
 
         # Re-verify physical rest pose & run_mode on CAN before energizing
-        if bus is not None and type(bus) is Bus:
+        if is_hw:
             q_check = [bus.read_param(m, 0x7019, "f32") for m in active_ids]
             far = [m for m in ARM_IDS if abs(q_check[m - 1]) > math.radians(4.0)]
             if far:
@@ -2502,7 +2392,7 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
             if any(modes.values()):
                 print(f"  cannot arm (run_mode != 0): {modes}")
                 continue
-            q_rest = q_check
+            q_rest[:] = q_check
 
         # 1. Enable real motors at zero gain, stiffen, and lift to ready pose
         ctrl.armed = True
@@ -2555,52 +2445,10 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
 
 
 def recover(bus, q_rest, a, reason):
-    """Freeze where the arm is, glide back to rest, fade torque on stops, disable."""
-    print(f"\nABORT: {reason}")
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-    except ValueError:
-        pass
-    try:
-        mot = list(bus.enabled)
-        if not mot:
-            return
-        n_mot = len(bus.active_ids)
-        q_now = [STATE["last_pos"].get(m, q_rest[m - 1]) for m in bus.active_ids]
-        print("  freezing at " + ", ".join(f"J{i + 1} {math.degrees(v):+.1f}" for i, v in enumerate(q_now)))
-        t = time.monotonic()
-        for _ in range(int(0.5 * RATE)):
-            try:
-                bus.mit_all(q_now, 1.0, ff_for(q_now[:6], 1.0, n_mot), motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-        q_target = list(q_rest[:6]) + ([a.gripper_closed_rad] if n_mot > 6 else [])
-        dist = max(abs(q_now[i] - q_target[i]) for i in range(6))
-        n = int(max(4.0, dist / 0.15) * RATE)
-        print(f"  returning to rest over {n / RATE:.0f} s")
-        for k in range(1, n + 1):
-            s = ease(k / n)
-            q = [q_now[i] + (q_target[i] - q_now[i]) * s for i in range(n_mot)]
-            try:
-                bus.mit_all(q, 1.0, ff_for(q[:6], 1.0 - s, n_mot), motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-        for k in range(int(RATE), -1, -1):
-            try:
-                bus.mit_all(q_target, k / RATE, [0.0] * n_mot, motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-    finally:
-        for m in reversed(list(bus.enabled)):
-            bus.disable(m)
-        bus.enabled.clear()
-        print("  disabled " + ", ".join(f"J{m}" for m in reversed(bus.active_ids)))
+    n = len(bus.active_ids)
+    target = list(q_rest[:6]) + ([a.gripper_closed_rad] if n > 6 else [])
+    recover_motion(bus, target, reason, math.radians(a.max_err_deg),
+                   lambda q, scale: ff_for(q[:6], scale, n), time)
 
 
 def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
@@ -2625,8 +2473,11 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
     except ValueError:
         pass
 
+    hardware = a.allow_hardware and not simulation_only(a) and make_real_bus is not None
     if ctrl is None:
-        ctrl = ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist)
+        ctrl = ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist,
+                          allow_hardware=hardware)
+    hardware = hardware and ctrl.allow_hardware
 
     use_gripper = not a.no_gripper
     active_ids = ALL_IDS if use_gripper else ARM_IDS
@@ -2679,10 +2530,11 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         t_next = time.monotonic()
 
     sim_follower = GestureFollower(ws, q_ready_sim, a.gripper_closed_rad, a)
-    print(f"  simulation LIVE (mode={a.mode}, anchor={a.anchor_mode}) | real robot DISARMED (click ARM REAL ROBOT when ready)")
+    control = "hardware available on request" if hardware else "simulation only"
+    print(f"  simulation LIVE (mode={a.mode}, anchor={a.anchor_mode}) | {control}")
 
     # --- 2. Real robot non-blocking state machine ---
-    real_state = "disarmed"   # disarmed | stiffening | lifting | armed | disarming | releasing
+    real_state = "disarmed"   # faulted is terminal for this session
     real_bus = None
     real_q_rest = None
     real_error = ""
@@ -2696,7 +2548,6 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
     real_disarm_n = 1
     real_disarm_from = None
     real_release_k = 0
-    real_last_cmd = None
     prev_sim_label = None
     prev_real_label = None
     last_log = 0.0
@@ -2719,51 +2570,41 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
 
     def close_real_bus():
         nonlocal real_bus, real_follower, real_state
-        if real_bus is not None:
-            for m in reversed(list(real_bus.enabled)):
-                try:
-                    mode = real_bus.disable(m)
-                    if mode != 0:
-                        print(f"  WARNING: J{m} did not confirm disable")
-                except (Abort, OSError):
-                    pass
-            real_bus.enabled.clear()
-            real_bus.close()
-            real_bus = None
+        disable_confirmed(real_bus)
+        real_bus.close()
+        real_bus = None
         real_follower = None
         real_state = "disarmed"
         ctrl.armed = False
         ctrl.clear_disarm()
-        print("  real robot DISARMED (motors disabled at rest, CAN released; simulation still live)")
+        print("  real robot DISARMED (motors disabled at rest, CAN released)")
 
     def fail_real(reason):
-        nonlocal real_error, real_bus
-        real_error = reason
-        print(f"\nREAL ROBOT ABORT: {reason}")
-        if real_bus is not None:
-            try:
+        nonlocal real_error, real_bus, real_state, real_follower
+        real_error = str(reason)
+        real_state = "disarmed"
+        try:
+            if real_bus is not None:
                 recover(real_bus, real_q_rest, a, reason)
-            finally:
+        except FeedbackFault as fault:
+            real_state = "faulted"
+            ctrl.inhibit_hardware()
+            real_error = str(fault)
+            print(real_error, file=sys.stderr)
+        finally:
+            if real_bus is not None:
                 real_bus.close()
                 real_bus = None
-        close_real_bus()
+            real_follower = None
+            ctrl.armed = False
+            ctrl.clear_disarm()
 
-    def step_real_mit(q_des, kp_scale, ff_scale, v_des=None, check_err=True):
-        nonlocal real_last_cmd
-        real_last_cmd = list(q_des)
+    def step_real_mit(q_des, kp_scale, ff_scale, v_des=None, returning=False):
         st = real_bus.mit_all(q_des, kp_scale, ff_for(q_des[:6], ff_scale, n_mot), v_des)
-        for m, s in st.items():
-            real_last[m] = s["pos"]
-            STATE["last_pos"][m] = s["pos"]
-            if s["temp"] > 70.0:
-                raise Abort(f"J{m} temperature {s['temp']:.0f} C")
-            if s["mode"] != 2:
-                raise Abort(f"J{m} left run mode (mode {s['mode']})")
-            if m <= 6:
-                e = s["pos"] - q_des[m - 1]
-                real_worst[m - 1] = max(real_worst[m - 1], abs(e))
-                if check_err and abs(e) > max_err:
-                    raise Abort(f"J{m} tracking error {math.degrees(e):+.2f} deg")
+        record_status(real_bus, st, q_des, max_err, returning=returning)
+        real_last.update(real_bus.last_pos)
+        for m in ARM_IDS:
+            real_worst[m - 1] = max(real_worst[m - 1], abs(real_last[m] - q_des[m - 1]))
 
     def publish_status(sim_label, real_label):
         if status_box is None:
@@ -2820,7 +2661,7 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
     t_next = time.monotonic()
     while True:
         quitting = stop["flag"] or vision_source.quit_requested or ctrl.should_quit()
-        if quitting and real_state == "disarmed":
+        if quitting and real_state in ("disarmed", "faulted"):
             break
 
         if vision_source.reanchor_requested or ctrl.consume_reanchor():
@@ -2833,7 +2674,7 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         obs, vis_err = vision_source.latest()
         if vis_err:
             if real_bus is not None:
-                fail_real(vis_err)
+                fail_real(Abort(vis_err))
             raise Abort(vis_err)
         now = time.monotonic()
 
@@ -2875,19 +2716,19 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         real_label = real_state
         try:
             if real_state == "disarmed":
-                if not quitting and ctrl.consume_arm():
+                if hardware and not quitting and ctrl.consume_arm():
                     real_error = ""
                     print("  ARM REAL ROBOT requested: connecting CAN & checking rest pose ...")
                     try:
                         real_bus, real_q_rest = make_real_bus()
                         real_last = {m: real_q_rest[m - 1] for m in active_ids}
-                        STATE["last_pos"].update(real_last)
+                        real_bus.last_pos = {}
                         for m in active_ids:
                             real_bus.send_mit(m, real_q_rest[m - 1], 0.0, 0.0)
                             real_bus.collect(0x02, [m], 0.02)
                             st = real_bus.enable(m)
                             if abs(st["pos"] - real_q_rest[m - 1]) > math.radians(1.0):
-                                raise Abort(
+                                raise FeedbackFault(
                                     f"J{m}: motor reports {math.degrees(st['pos']):+.2f} deg, "
                                     f"mechPos was {math.degrees(real_q_rest[m - 1]):+.2f} deg"
                                 )
@@ -2899,20 +2740,9 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                         real_label = "stiffening"
                         print(f"  real J1-J{n_mot} enabled at zero gain; stiffening ...")
                     except (Abort, OSError) as e:
-                        real_error = str(e)
-                        print(f"  cannot arm real robot: {real_error}")
-                        if real_bus is not None:
-                            for m in reversed(list(real_bus.enabled)):
-                                try:
-                                    real_bus.disable(m)
-                                except (Abort, OSError):
-                                    pass
-                            real_bus.enabled.clear()
-                            real_bus.close()
-                            real_bus = None
-                        ctrl.armed = False
-                        real_state = "disarmed"
-                        real_label = "disarmed"
+                        print(f"  cannot arm real robot: {e}")
+                        fail_real(e)
+                        real_label = real_state
 
             elif real_state == "stiffening":
                 real_stiff_k += 1
@@ -2974,7 +2804,7 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             elif real_state == "disarming":
                 if real_disarm_hold > 0:
                     real_disarm_hold -= 1
-                    step_real_mit(real_disarm_from[:n_mot], 1.0, 1.0, check_err=False)
+                    step_real_mit(real_disarm_from[:n_mot], 1.0, 1.0, returning=True)
                 else:
                     real_disarm_k += 1
                     s = ease(real_disarm_k / real_disarm_n)
@@ -2982,7 +2812,7 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                     q7_from = real_disarm_from[6] if use_gripper else a.gripper_closed_rad
                     q7 = q7_from + (a.gripper_closed_rad - q7_from) * s
                     ffs = min(1.0, (1.0 - s) / 0.1)
-                    step_real_mit(q6 + ([q7] if use_gripper else []), 1.0, ffs, check_err=False)
+                    step_real_mit(q6 + ([q7] if use_gripper else []), 1.0, ffs, returning=True)
                     if real_disarm_k >= real_disarm_n:
                         real_release_k = int(1.0 * RATE)
                         real_state = "releasing"
@@ -2991,14 +2821,14 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             elif real_state == "releasing":
                 q_end = list(real_q_rest[:6]) + ([a.gripper_closed_rad] if use_gripper else [])
                 n_rel = int(1.0 * RATE)
-                step_real_mit(q_end, max(0.0, real_release_k / n_rel), 0.0, check_err=False)
+                step_real_mit(q_end, max(0.0, real_release_k / n_rel), 0.0, returning=True)
                 real_release_k -= 1
                 if real_release_k < 0:
                     close_real_bus()
                 real_label = real_state
         except (Abort, OSError) as e:
-            fail_real(str(e))
-            real_label = "disarmed"
+            fail_real(e)
+            real_label = real_state
 
         if sim_label != prev_sim_label or real_label != prev_real_label:
             print(f"  [sim={sim_label} | real={real_label}]")
@@ -3031,6 +2861,8 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         for m in reversed(list(sim_bus.enabled)):
             sim_bus.disable(m)
         sim_bus.enabled.clear()
+    if real_state == "faulted":
+        raise FeedbackFault(real_error)
     return real_worst if any(real_worst) else sim_worst
 
 
@@ -3039,6 +2871,32 @@ def resolve_args(a):
     if getattr(a, "mirror", None) is None:
         a.mirror = (a.mode == "external")
     return a
+
+
+def simulation_only(a):
+    return any(getattr(a, flag, False) for flag in ("sim", "dry_run", "scripted"))
+
+
+def validate_hardware_args(ap, a):
+    for name, value in vars(a).items():
+        if isinstance(value, float) and not math.isfinite(value):
+            ap.error(f"--{name.replace('_', '-')} must be finite")
+    for name in ("max_err_deg", "max_tip_speed", "max_tip_accel", "max_joint_speed",
+                 "max_wrist_speed", "max_wrist_accel", "filter_min_cutoff", "hand_stale_s", "fps"):
+        if getattr(a, name) <= 0:
+            ap.error(f"--{name.replace('_', '-')} must be positive")
+    if a.move_s < DT:
+        ap.error("--move-s must span at least one control tick")
+    if not 0.0 <= a.vel_ff <= 1.0:
+        ap.error("--vel-ff must be between 0 and 1")
+    if not -0.15 <= a.gripper_closed_rad < a.gripper_open_rad <= 4.8:
+        ap.error("gripper targets must fit the startup range with closed < open <= 4.8 rad")
+    if min(a.gripper_speed, a.gripper_kp, a.gripper_kd, a.filter_beta) < 0:
+        ap.error("gripper speed, gains and filter beta must be nonnegative")
+    if a.allow_hardware and simulation_only(a):
+        ap.error("--allow-hardware cannot be combined with --sim, --dry-run, or --scripted")
+    if a.auto_arm and not a.allow_hardware:
+        ap.error("--auto-arm requires --allow-hardware")
 
 
 def build_arg_parser():
@@ -3064,7 +2922,7 @@ def build_arg_parser():
     ap.add_argument("--model", default=DEFAULT_MODEL, help="path to MediaPipe hand_landmarker.task")
     ap.add_argument("--preview", action="store_true", help="show local OpenCV preview window")
     ap.add_argument("--web-preview", type=int, default=0, metavar="PORT",
-                    help="serve live MJPEG preview at http://0.0.0.0:PORT/ (works headless/over SSH)")
+                    help=f"serve live MJPEG preview at http://{WEB_HOST}:PORT/ (use SSH port forwarding remotely)")
 
     ap.add_argument("--scale-x", type=float, default=0.30,
                     help="forward/back sensitivity (m per unit log-scale depth; 0 disables depth)")
@@ -3073,8 +2931,8 @@ def build_arg_parser():
     ap.add_argument("--no-wrist", action="store_true",
                     help="start with 3-DOF wrist tracking (J4 pitch, J5 yaw, J6 roll) OFF (level gripper)")
     ap.add_argument("--wrist-scale", type=float, default=1.0, help="wrist orientation gain (default 1.0)")
-    ap.add_argument("--max-wrist-speed", type=float, default=1.2, help="max wrist joint speed J4-J6 (rad/s)")
-    ap.add_argument("--max-wrist-accel", type=float, default=5.0, help="max wrist angular accel J4-J6 (rad/s^2)")
+    ap.add_argument("--max-wrist-speed", type=float, default=1.2, help="max commanded speed of each wrist joint J4-J6, including J4 leveling (rad/s)")
+    ap.add_argument("--max-wrist-accel", type=float, default=5.0, help="max tracking acceleration of wrist orientation offsets (rad/s^2)")
     ap.add_argument("--wrist-roll", action="store_true", help=argparse.SUPPRESS)
 
     ap.add_argument("--max-tip-speed", type=float, default=0.20, help="max gripper-tip speed (m/s)")
@@ -3091,6 +2949,8 @@ def build_arg_parser():
     ap.add_argument("--clutch-timeout", type=float, default=1.5,
                     help="seconds hand out of view before re-engaging smoothly (0 = never reset)")
     ap.add_argument("--hand-stale-s", type=float, default=0.20, help="max age of hand observation (s)")
+    ap.add_argument("--allow-hardware", action="store_true",
+                    help="allow physical control on CAN (simulation only by default)")
     ap.add_argument("--auto-arm", action="store_true",
                     help="arm immediately on startup instead of waiting for ARM in the browser UI")
     ap.add_argument("--tutorial", action="store_true",
@@ -3114,17 +2974,15 @@ def build_arg_parser():
 
 
 def main():
-    a = build_arg_parser().parse_args()
+    ap = build_arg_parser()
+    a = ap.parse_args()
     if a.list_cameras:
         print_cameras()
         return
     if not a.mode:
         sys.exit("error: --mode {pov,external} is required (or pass --list-cameras)")
     resolve_args(a)
-    if not 0.0 <= a.vel_ff <= 1.0:
-        sys.exit("--vel-ff must be between 0 and 1")
-    if a.gripper_open_rad <= a.gripper_closed_rad or a.gripper_open_rad > 4.8:
-        sys.exit("--gripper-open-rad must be > --gripper-closed-rad and <= 4.8 rad")
+    validate_hardware_args(ap, a)
 
     if a.preview and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         sys.exit("--preview requires a graphical display (DISPLAY/WAYLAND_DISPLAY unset); "
@@ -3134,8 +2992,7 @@ def main():
     kp_list = KP_ARM + ([a.gripper_kp] if use_gripper else [])
     kd_list = KD_ARM + ([a.gripper_kd] if use_gripper else [])
 
-    # Browser UI mode (--web-preview): ONE unified experience — simulation is ALWAYS ON,
-    # and clicking ARM REAL ROBOT connects to CAN (--iface) on demand.
+    # The browser simulation runs continuously. Physical controls require explicit opt-in.
     if a.web_preview and not a.dry_run:
         q_rest_sim = [0.0] * len(active_ids)
         sim_bus = SimBus(active_ids, kp_list, kd_list, q_rest_sim)
@@ -3143,18 +3000,22 @@ def main():
             "state": "sim:starting", "sim_state": "starting", "real_state": "disarmed",
             "real_error": "", "tip": K.tip([0.0] * 6), "openness": 0.0, "q7_deg": 0.0,
         }
-        ctrl = ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist)
+        ctrl = ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist,
+                          allow_hardware=a.allow_hardware)
         tutorial = TutorialGuide(
             mode=a.mode, mirror=a.mirror, use_gripper=use_gripper,
             use_wrist=not a.no_wrist, active=a.tutorial,
         )
         web_srv = WebPreviewServer(a.web_preview, ctrl=ctrl, status_cb=lambda: dict(status_box), tutorial=tutorial)
         web_srv.start()
-        print(f"Unified Sim + Real-Robot Web UI listening at http://0.0.0.0:{a.web_preview}/")
+        print(f"Web Preview listening at http://{WEB_HOST}:{a.web_preview}/")
         vis = VisionThread(a, lambda: dict(status_box), web_server=web_srv)
         try:
             vis.start()
-            make_real = lambda: connect_real_bus(a.iface, active_ids, kp_list, kd_list, use_gripper)
+            make_real = None
+            if a.allow_hardware:
+                def make_real():
+                    return connect_real_bus(a.iface, active_ids, kp_list, kd_list, use_gripper)
             worst = run_unified(sim_bus, make_real, vis, q_rest_sim, a, status_box=status_box, ctrl=ctrl, tutorial=tutorial)
         except (Abort, OSError) as e:
             print(f"\nABORT: {e}")
@@ -3169,7 +3030,7 @@ def main():
 
     # CLI / local-window mode (no --web-preview, or --dry-run)
     bus = None
-    if a.sim:
+    if not a.dry_run and not a.allow_hardware:
         q_rest = [0.0] * len(active_ids)
         bus = SimBus(active_ids, kp_list, kd_list, q_rest)
         print("running local 7-motor MIT physics simulation (no CAN)")
@@ -3180,12 +3041,13 @@ def main():
 
     status_box = {"state": "starting", "sim_state": "starting", "real_state": "disarmed",
                   "real_error": "", "tip": K.tip([0.0] * 6), "openness": 0.0, "q7_deg": 0.0}
-    ctrl = ArmControl(start_armed=True, wrist_enabled=not a.no_wrist)
+    ctrl = ArmControl(start_armed=True, wrist_enabled=not a.no_wrist,
+                      allow_hardware=a.allow_hardware)
     web_srv = None
     if a.web_preview:
         web_srv = WebPreviewServer(a.web_preview, ctrl=ctrl, status_cb=lambda: dict(status_box))
         web_srv.start()
-        print(f"Dry-run Web Preview listening at http://0.0.0.0:{a.web_preview}/")
+        print(f"Dry-run Web Preview listening at http://{WEB_HOST}:{a.web_preview}/")
 
     vis = VisionThread(a, lambda: dict(status_box), web_server=web_srv)
     try:
@@ -3193,7 +3055,10 @@ def main():
         worst = run(bus, vis, q_rest, a, status_box=status_box, ctrl=ctrl, start_armed=True)
     except (Abort, OSError) as e:
         if bus is not None:
-            recover(bus, q_rest, a, str(e))
+            try:
+                recover(bus, q_rest, a, e)
+            except FeedbackFault as fault:
+                print(fault, file=sys.stderr)
         else:
             print(f"\nABORT: {e}")
         sys.exit(2)
@@ -3205,10 +3070,6 @@ def main():
             bus.close()
 
     if bus is not None:
-        for m in reversed(list(bus.enabled)):
-            mode = bus.disable(m)
-            if mode != 0:
-                print(f"  WARNING: J{m} did not confirm disable")
         print(f"done; back at rest, J1-J{len(active_ids)} disabled")
         print("  worst tracking error J1-J6 (deg): " + "  ".join(
             f"J{i + 1} {math.degrees(v):5.2f}" for i, v in enumerate(worst)

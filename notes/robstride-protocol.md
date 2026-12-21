@@ -115,7 +115,7 @@ The type field is 5 bits, so types 0–31 are possible. The manuals define 0–4
 
 (Docs: RS06-EN §4.1.1, §4.1.3, §4.1.8, §4.1.10. Docs: OTA-EN sections 2–4. Observed: type 0 replies `00000NFE`; type 17 replies matched on type 0x11 with motor ID in bits 15..8 and status 0x00, via read-joints.py and move-joints.py.)
 
-**Inference, not verified:** which host ID a motor puts in bits 7..0 of a reply to a type 1 frame. Type 1 carries no host ID, so the motor must use a stored or most-recently-seen host ID. The scripts here match on type and bits 15..8 only, so the low byte was not checked. A driver should not filter type 2 replies on the low byte (section 12).
+**Inference, not verified:** which host ID a motor puts in bits 7..0 of a reply to a type 1 frame. Type 1 carries no host ID, so the motor must use a stored or most-recently-seen host ID. The trial scripts checked type and motor ID only. The current scripts assume a dedicated host and check the destination byte as well. Verify it against a capture before relying on it (section 12).
 
 ---
 
@@ -1332,7 +1332,8 @@ These are recommendations (Inference) unless labelled. They draw on motorbridge'
 
 ### 12.4 Reply matching
 
-- Match on **type + bits 15..8 (motor ID)**. Do not require the low byte to equal your host ID for type 2: type 1 commands carry no host ID (2.3). MB `accepts_frame` also ignores the low byte.
+- The current controllers require a classic extended data frame with eight payload bytes, the expected type, motor ID and destination. For type 2 they assume the documented host 0xFD. The previous trials did not measure this byte after a type 1 request. A different byte will cause a missing-reply fault.
+- The controllers discard queued replies before each batch and check for fault and reset reports while doing so. A single deadline covers sending and collecting the motion batch. This bounds host waiting time. An identically tagged late reply arriving inside a later transaction can still look current. Run one CAN client at a time.
 - Type 17: also require the echoed index in bytes 0..1 to equal the requested one (MB #26, CHANGELOG 0.6.0). On status ≠ 0, fail at once and do not retry other host IDs (CHANGELOG 0.6.1).
 - A type 2 frame does not say which request it answers. Keep at most one status-producing request (types 1, 3, 4, 6, 18, 22) outstanding per motor. Or treat type 2 purely as a timestamped state update and confirm intent from the mode bits (Code: MB #24 added a feedback sequence number and freshness metadata for this reason).
 - Type 22's reply may be type 0 or type 2 (3.14), so accept either.
@@ -1345,7 +1346,7 @@ These are recommendations (Inference) unless labelled. They draw on motorbridge'
 |---|---|---|---|
 | type 0 ping | 0.6 ms median; 2.6 ms worst under a 7-motor burst | 10–20 ms | yes, up to 3 (idempotent) |
 | type 17 read | about 0.5 ms (MB #29) | 10–20 ms | yes, up to 3, unless status = 01 |
-| type 1 MIT | one reply per frame; all six replies of a 100 Hz tick within 12 ms (Observed, TRIALS §4.4) | the next control period | **no**: the next cycle supersedes it. Count consecutive misses and stop after a few. |
+| type 1 MIT | one reply per frame; all six replies of a 100 Hz tick within 12 ms (Observed, TRIALS §4.4) | the next control period | **no**: the next cycle supersedes it. The current controllers stop on the first incomplete motion batch. |
 | type 3 enable | under 50 ms (Observed via move-joints.py timeout) | 50 ms | Do not blindly resend. Confirm with a zero-gain type 1 at p0 and check the mode bits. |
 | type 4 disable | | 50 ms | Idempotent, but it drops the joint. Resend only if a drop is the intent. |
 | type 18 write | reply type 2 (Docs) | 20–50 ms | yes if the value is absolute; **verify with type 17** (reBotArm_control_py PR #12) |
@@ -1437,7 +1438,7 @@ MB's own timeouts are much more conservative (at least 120 ms per try, at least 
 | 38 | PP speed register | Manual: vel_max 0x7024 | MB legacy `pos-vel` (≤ 0.5.0) and `ROBSTRIDE_API.md`: 0x7017 | n/a |
 | 39 | RS00 limit_torque | 0x700B range 0–14 | 0x2007 limit_torque max/default 17 | Observed 0x700B = 14.0 |
 | 40 | 0x2019 limit_cur on RS06 | 0x7018 range 0–57 A | 0x2019 max/default 23 (looks copied) | not read |
-| 41 | Type 2 status reply to type 1: host byte | Manual: host CAN ID | Type 1 carries no host ID | unverified (scripts ignore the low byte) |
+| 41 | Type 2 status reply to type 1: host byte | Manual: host CAN ID | Type 1 carries no host ID | unverified in the trials (current controllers expect 0xFD) |
 | 42 | Index of mechVel | Manuals: mechVel 0x701B; 0x701A is iqf (filtered current) | GRAV rev. 2: "mechVel (0x701A) is not rad/s" | not tested. Inference: GRAV read iqf. |
 | 43 | Zero offset vs URDF | GRAV rev. 2 and Observed: motor zero = URDF q = 0, identity mapping | Retracted first pass of GRAV / PR #20 summaries: +0.28/+0.40/+0.30 rad on j2–j4. GRAV rev. 2's own fit table still shows +0.26 on joint4. | **Observed: identity; rest pose reads within about 1.5° of 0; circles tracked (8.3 item 6).** |
 

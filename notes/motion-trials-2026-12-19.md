@@ -2,6 +2,8 @@
 
 This is what was done with the arm on host `bragg` on 2026-12-19, from a bare CAN link to tracing circles with the gripper tip. It gives the measured results and what they mean.
 
+These results describe the scripts used during the trials. See [the current controls and fault behavior](../README.md#what-a-fault-means) before operating the arm.
+
 Companion documents:
 - `seeed-b601-rs-getting-started.md`: Seeed setup, hardware and protocol summary, measured bus facts (section 11).
 - `robstride-protocol.md`: the full RobStride CAN protocol reference.

@@ -10,6 +10,7 @@
 #
 # Options:
 #   --minimal       install only hand-following deps (skip mujoco/viser/URDF)
+#   --rebuild-venv  preserve the old .venv under .venv-backup.* and recreate it after a move
 #   --skip-assets   skip downloading MediaPipe model and Seeed URDF meshes
 #   --fix-perms     add $USER to the 'video' group and grant immediate /dev/video* ACL (uses sudo)
 #   --python VER    Python version for .venv (default: host python3 if >= 3.10, else 3.12)
@@ -26,6 +27,7 @@ URDF_REPO="https://github.com/Seeed-Projects/reBotArm_control_py.git"
 URDF_DIR="$CACHE_DIR/reBotArm_control_py"
 
 MINIMAL=0
+REBUILD_VENV=0
 SKIP_ASSETS=0
 FIX_PERMS=0
 PY_VER=""
@@ -37,6 +39,7 @@ info()  { printf '\n==> %s\n' "$*"; }
 while [[ $# -gt 0 ]]; do
   case $1 in
     --minimal)     MINIMAL=1; shift ;;
+    --rebuild-venv) REBUILD_VENV=1; shift ;;
     --skip-assets) SKIP_ASSETS=1; shift ;;
     --fix-perms)   FIX_PERMS=1; shift ;;
     --python)      [[ $# -ge 2 ]] || die "--python needs a version"; PY_VER=$2; shift 2 ;;
@@ -65,8 +68,18 @@ if [[ -z $PY_VER ]]; then
 fi
 
 info "Creating/updating virtual environment at $VENV_DIR (Python $PY_VER)"
-if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  uv venv "$VENV_DIR" --python "$PY_VER"
+if (( REBUILD_VENV )) && [[ -e "$VENV_DIR" ]]; then
+  backup=$(mktemp -d "$REPO_DIR/.venv-backup.XXXXXXXX")
+  mv -- "$VENV_DIR" "$backup/.venv"
+  echo "Previous environment preserved at $backup/.venv"
+fi
+if [[ ! -e "$VENV_DIR" ]]; then
+  uv venv --relocatable "$VENV_DIR" --python "$PY_VER"
+elif [[ ! -x "$VENV_DIR/bin/python" || ! -f "$VENV_DIR/bin/activate" ]]; then
+  die "Incomplete .venv. Run ./setup.sh --rebuild-venv to preserve it and install a fresh environment."
+elif grep -Eq "^VIRTUAL_ENV=['\"]/" "$VENV_DIR/bin/activate" &&
+     ! grep -Fq -- "$VENV_DIR" "$VENV_DIR/bin/activate"; then
+  die "The virtual environment points to an old checkout. Run ./setup.sh --rebuild-venv."
 else
   echo "using existing $VENV_DIR ($("$VENV_DIR/bin/python" --version))"
 fi
@@ -94,7 +107,9 @@ if (( ! SKIP_ASSETS )); then
     if [[ ! -f "$URDF_DIR/urdf/RS/urdf/ReBot_Arm_RS.urdf" ]]; then
       if command -v git >/dev/null 2>&1; then
         info "Fetching Seeed B601-RS URDF + meshes to $URDF_DIR"
-        rm -rf "$URDF_DIR"
+        if [[ -e "$URDF_DIR" ]]; then
+          die "Incomplete URDF cache at $URDF_DIR. Move it aside before retrying, or use --skip-assets."
+        fi
         git clone --depth 1 --filter=blob:none --sparse "$URDF_REPO" "$URDF_DIR"
         git -C "$URDF_DIR" sparse-checkout set urdf/RS
       else
@@ -149,9 +164,11 @@ Setup complete! Quick commands:
   # List webcams & supported resolutions:
   .venv/bin/python scripts/follow-hand.py --list-cameras
 
-  # Unified 3D MuJoCo + Viser UI (simulation always on; ARM/DISARM real robot in browser):
+  # 3D simulation on http://127.0.0.1:8080/
   .venv/bin/python scripts/sim-follow-hand-3d.py --mode external --res=1080p
 
-  # Unified 2D side-by-side Web UI (simulation always on; ARM/DISARM real robot in browser):
+  # 2D simulation on the same port. Run one preview at a time.
   .venv/bin/python scripts/follow-hand.py --mode external --res=1080p --web-preview=8080
+
+  # Both previews default to simulation. See notes/hand-following.md for hardware controls.
 EOF

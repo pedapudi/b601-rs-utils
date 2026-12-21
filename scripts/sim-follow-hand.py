@@ -14,7 +14,7 @@ Tests:
        - External mode: opposite X/Y mapping directions verified end-to-end.
        - Gripper grasping an object (J7 stalled mid-close) does NOT abort J1-J6.
        - Obstacle blocking J3 mid-follow triggers safe recover() and disables all 7 motors.
-       - Unexpected motor reset announcement (type 0) mid-run triggers safe recover().
+       - Unexpected motor reset announcement (type 0) mid-run inhibits further motion.
 """
 import contextlib
 import dataclasses
@@ -201,7 +201,7 @@ class FakeBus(fh.Bus):
             m = (ident >> 8) & 0xFF
             if ctype == 0x00 and (ident & 0xFF) == 0xFE:
                 self.queue = []
-                raise fh.Abort(f"unexpected motor reset announcement (ID 0x{m:02X})")
+                raise fh.FeedbackFault(f"unexpected motor reset announcement (ID 0x{m:02X})")
             if ctype == want_type and m in motors and m not in got:
                 got[m] = (ident, data)
             else:
@@ -246,7 +246,6 @@ def run_scenario(mode, hand_fn, quit_at=16.0, block_j3_at=None, block_j7_at=None
     plant = Plant(q_rest)
     ft = FakeTime(plant)
     fh.time = ft
-    fh.STATE["last_pos"].clear()
     kp = fh.KP_ARM + [a.gripper_kp]
     kd = fh.KD_ARM + [a.gripper_kd]
     bus = FakeBus(plant, fh.ALL_IDS, kp, kd)
@@ -279,16 +278,19 @@ def run_scenario(mode, hand_fn, quit_at=16.0, block_j3_at=None, block_j7_at=None
                 bus.disable(m)
             outcome = "completed"
         except fh.Abort as e:
-            fh.recover(bus, q_rest, a, str(e))
             worst = []
-            outcome = f"aborted ({e}) -> recovered"
+            try:
+                fh.recover(bus, q_rest, a, e)
+                outcome = f"aborted ({e}) -> recovered"
+            except fh.FeedbackFault as fault:
+                outcome = str(fault)
     return dict(outcome=outcome, trace=trace, final=list(plant.q), enabled=sorted(plant.enabled),
                 worst=worst, log=buf.getvalue())
 
 
 def test_unified_sim_and_real():
     """Verify ONE unified loop: always-on sim + on-demand real CAN ARM (with gentle ramp) & DISARM."""
-    a = make_args("pov", anchor_mode="center", engage_s=2.0, move_s=2.0)
+    a = make_args("pov", anchor_mode="center", engage_s=2.0, move_s=2.0, allow_hardware=True)
     q_rest_sim = [0.0] * 7
     q_rest_real = [math.radians(x) for x in (0.4, 0.2, 0.05, -0.08, -1.0, 0.05)] + [0.0]
     sim_plant = Plant(q_rest_sim)
@@ -311,7 +313,6 @@ def test_unified_sim_and_real():
 
     dt_clk = DualTime()
     fh.time = dt_clk
-    fh.STATE["last_pos"].clear()
     kp = fh.KP_ARM + [a.gripper_kp]
     kd = fh.KD_ARM + [a.gripper_kd]
     sim_bus = FakeBus(sim_plant, fh.ALL_IDS, kp, kd)
@@ -333,7 +334,7 @@ def test_unified_sim_and_real():
         return fh.HandObs(t, u=0.75, v=0.30, scale=sc, openness=0.80, roll=0.0)
 
     vis = ScriptedVision(dt_clk, hand_fn, quit_at=45.0)
-    ctrl = fh.ArmControl(start_armed=False)
+    ctrl = fh.ArmControl(start_armed=False, allow_hardware=True)
     status_box = {"sim_state": "starting", "real_state": "disarmed", "real_error": ""}
     events = [
         (4.8, "request_arm"),       # 1st attempt: simulated CAN failure -> sim MUST stay live!
@@ -400,7 +401,7 @@ def test_unified_sim_and_real():
     assert real_plant.enabled == set() and sim_plant.enabled == set()
     assert all(b.closed for b in real_buses)
     assert all(abs(real_plant.q[i]) < math.radians(3.0) for i in range(6))
-    print(f"[PASS] Unified sim + real ARM/DISARM: sim always live, CAN error handled cleanly, "
+    print(f"[PASS] Unified ARM/DISARM with fake hardware: sim always live, CAN error handled cleanly, "
           f"real ramped smoothly (peak {peak_v:.2f} m/s -> y={r_at_12[3][1]:+.3f}, J7={r_at_12[4]:.2f} rad), "
           f"disarmed & closed CAN, re-armed & quit OK")
 
@@ -599,6 +600,101 @@ def test_wrist_3dof():
           f"30Hz smooth max_dv={max_dv_w:.3f} rad/s): J4={p_meas:+.1f}°, J5={y_meas:+.1f}°, J6={r_meas:+.1f}°")
 
 
+def _external_wrist_obs(t, angle=0.0, hand="left", label=None, has_3d=True,
+                        distance=0.6, center_u=0.5, openness=1.0):
+    """Rotate an upright hand about the camera's optical axis, then project it."""
+    axis = _rot_mat((0, 0, 1), math.radians(angle))
+    world = [
+        Pt(*(sum(axis[i][j] * component for j, component in enumerate((p.x, p.y, p.z)))
+             for i in range(3)))
+        for p in _synth_hand_cam("external", hand, openness)
+    ]
+    aspect = 4.0 / 3.0
+    image = [
+        Pt(center_u + 0.9 * p.x / ((distance + p.z) * aspect),
+           0.5 + 0.9 * p.y / (distance + p.z))
+        for p in world
+    ]
+    return fh.extract_hand_obs(image, world if has_3d else None, aspect, t, handedness=label or hand)
+
+
+def test_wrist_landmark_loss():
+    ws = fh.Workspace([0.0] * 6)
+    ready, _ = K.ik_level(ws.ready_tip, [0.0, 0.4, 0.4])
+    for mode, angle, set_level in (("center", 0.0, False), ("center", 35.0, True),
+                                   ("relative", 35.0, False), ("relative", 35.0, True)):
+        a = make_args("external", anchor_mode=mode, anchor_hold=0.0, engage_s=0.0)
+        follower = fh.GestureFollower(ws, ready, 0.0, a)
+        if set_level:
+            assert follower.zero_wrist_from_obs(_external_wrist_obs(0.0, angle))
+        # Relative mode can acquire image position before a 3D frame is available.
+        for k in range(60):
+            t = k * fh.DT
+            obs = _external_wrist_obs(t, angle, has_3d=(mode != "relative" or k >= 20))
+            follower.step(obs, t)
+            assert max(abs(w) for w in follower.pyr_goal) < math.radians(2), follower.pyr_goal
+        baseline_pyr = follower.pyr_goal[:]
+        baseline_pos = follower.p_goal[:]
+        baseline_open = follower.last_openness
+        for k in range(60, 130):
+            t = k * fh.DT
+            obs = _external_wrist_obs(t, angle, has_3d=False, distance=0.48,
+                                      center_u=0.57, openness=0.0)
+            if angle == 0:
+                assert abs(math.degrees(obs.roll)) > 170.0  # Raw left-hand index–pinky axis.
+            follower.step(obs, t)
+            assert follower.pyr_goal == baseline_pyr
+            assert follower.p_goal[0] == baseline_pos[0]
+        assert abs(follower.p_goal[1] - baseline_pos[1]) > 0.02
+        assert follower.last_openness < baseline_open - 0.4
+        # Same wrist/position on recovery, including an inverted MediaPipe label.
+        for k in range(130, 180):
+            t = k * fh.DT
+            follower.step(_external_wrist_obs(t, angle, label="right"), t)
+            assert math.dist(follower.pyr_goal, baseline_pyr) < math.radians(1)
+            assert abs(follower.p_goal[0] - baseline_pos[0]) < 1e-5
+        # Now actually switch to the other hand while moving, with its correct label.
+        for k in range(180, 340):
+            t = k * fh.DT
+            follower.step(_external_wrist_obs(t, angle + 25.0, hand="right"), t)
+        pitch, yaw, roll = map(math.degrees, follower.pyr_goal)
+        assert abs(yaw + 25.0) < 2.0 and abs(pitch) < 2.0 and abs(roll) < 2.0, (pitch, yaw, roll)
+    print("[PASS] 3D landmark loss and recovery preserve wrist and depth references, label flips, and hand swaps")
+
+
+def test_wrist_joint_speed():
+    a = make_args("external", max_wrist_speed=0.25, engage_s=0.0)
+    ws = fh.Workspace([0.0] * 6)
+    ready, _ = K.ik_level(ws.ready_tip, [0.0, 0.4, 0.4])
+    follower = fh.GestureFollower(ws, ready, 0.0, a)
+    plant = Plant(ready + [0.0])
+    bus = FakeBus(plant, fh.ALL_IDS[:6], fh.KP_ARM, fh.KD_ARM)
+    # Forward and down increases the leveling angle while the hand pitches up.
+    goal = [ws.ready_tip[0] + 0.11, 0.0, ws.ready_tip[2] - 0.07]
+    wrist_goal = [0.25, 0.12, -0.16]
+    prev_q = ready
+    prev_wire_j4 = None
+    concurrent_motion = False
+    for k in range(500):
+        q, v, _, _ = follower.step_to_goal(goal, wrist_goal, 0.0, True, k * fh.DT)
+        for i in range(3, 6):
+            assert abs(q[i] - prev_q[i]) <= a.max_wrist_speed * fh.DT + 1e-12, (k, i, v)
+            assert abs(v[i]) <= a.max_wrist_speed + 1e-12, (k, i, v)
+        bus.mit_all(q, 1.0, [0.0] * 6, v_des=v)
+        wire_j4 = plant.cmd[4][0]
+        if prev_wire_j4 is not None:
+            quantization = fh.LIM[3]["p"] / 32767
+            assert abs(wire_j4 - prev_wire_j4) <= a.max_wrist_speed * fh.DT + quantization + 1e-12
+        prev_wire_j4 = wire_j4
+        if abs(v[1] - v[2]) > 0.1 and v[3] >= 0.99 * a.max_wrist_speed:
+            concurrent_motion = True
+        prev_q = q
+    assert concurrent_motion, "test did not exercise combined J4 leveling and wrist motion"
+    assert math.dist(follower.p_cmd, goal) < 1e-3
+    assert math.dist(follower.pyr_cmd, wrist_goal) < math.radians(1)
+    print("[PASS] physical J4–J6 command rates remain capped during concurrent arm and wrist motion")
+
+
 def test_tutorial_guide():
     """Verify TutorialGuide progresses through all 8 interactive steps + skip/restart/filtered modes."""
     tut = fh.TutorialGuide(mode="external", mirror=True, use_gripper=True, use_wrist=True, active=True)
@@ -659,6 +755,8 @@ def test_tutorial_guide():
 def main():
     test_gesture_math()
     test_wrist_3dof()
+    test_wrist_landmark_loss()
+    test_wrist_joint_speed()
     test_tutorial_guide()
 
     # Lift takes ~5.0 s (1 s ramp + 4 s lift). Hand starts visible at t=5.2 s, anchors by t=5.6 s.
@@ -736,11 +834,12 @@ def main():
     assert all(abs(r_obs["final"][i]) < math.radians(3.0) for i in range(6)), f"didn't return to rest: {r_obs['final']}"
     print(f"[PASS] J3 obstacle abort: {r_obs['outcome']}; returned to rest, all disabled")
 
-    # 6. Unexpected motor reset announcement mid-run -> must abort & recover safely
+    # 6. Unexpected motor reset announcement mid-run -> no blind motion or release
     r_rst = run_scenario("pov", scripted_hand, quit_at=16.5, anchor_mode="relative", engage_s=0.5, reset_at=8.0)
     assert "unexpected motor reset announcement" in r_rst["outcome"], r_rst["outcome"]
-    assert r_rst["enabled"] == []
-    print(f"[PASS] motor reset detection: {r_rst['outcome']}; all disabled")
+    assert "Motor state unknown" in r_rst["outcome"]
+    assert r_rst["enabled"] == fh.ALL_IDS
+    print(f"[PASS] motor reset detection: {r_rst['outcome']}")
 
     print("\nALL TESTS PASSED")
 

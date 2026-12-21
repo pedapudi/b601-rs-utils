@@ -15,12 +15,11 @@ import json
 import math
 import os
 import socket
-import struct
 import sys
-import time
 
-CAN_EFF_FLAG, CAN_ERR_FLAG, CAN_EFF_MASK = 0x80000000, 0x20000000, 0x1FFFFFFF
-FRAME = struct.Struct("=IB3x8s")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from b601_can import FeedbackFault, read_parameter
+
 PARAMS = [  # (name, index, kind)
     ("mechPos", 0x7019, "f32"),
     ("zero_sta", 0x7029, "u8"),
@@ -33,31 +32,10 @@ JOINTS = {1: "J1 base yaw", 2: "J2 shoulder", 3: "J3 elbow", 4: "J4 wrist",
 
 def read_param(s, host, motor, index, kind, timeout=0.05, tries=3):
     """Return (value, None) or (None, reason)."""
-    cid = CAN_EFF_FLAG | (0x11 << 24) | (host << 8) | motor
-    req = FRAME.pack(cid, 8, struct.pack("<H6x", index))
-    for _ in range(tries):
-        s.send(req)
-        deadline = time.monotonic() + timeout
-        while (left := deadline - time.monotonic()) > 0:
-            s.settimeout(left)
-            try:
-                rid, dlc, data = FRAME.unpack(s.recv(16))
-            except socket.timeout:
-                break
-            if rid & CAN_ERR_FLAG or not rid & CAN_EFF_FLAG:
-                continue
-            ident = rid & CAN_EFF_MASK
-            if (ident >> 24) != 0x11 or ((ident >> 8) & 0xFF) != motor:
-                continue
-            if struct.unpack_from("<H", data)[0] != index:
-                continue
-            status = (ident >> 16) & 0xFF
-            if status:
-                return None, f"rejected (status 0x{status:02X})"
-            if kind == "f32":
-                return struct.unpack_from("<f", data, 4)[0], None
-            return data[4], None
-    return None, "no reply"
+    try:
+        return read_parameter(s, motor, index, kind, host, timeout, tries), None
+    except FeedbackFault as exc:
+        return None, str(exc)
 
 
 def main():
@@ -69,8 +47,17 @@ def main():
     ap.add_argument("--log", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                    "..", "calibration", "joint-readings.jsonl"))
     a = ap.parse_args()
-    lo, _, hi = a.ids.partition("-")
-    ids = list(range(int(lo, 0), int(hi or lo, 0) + 1))
+    if not 0 <= a.host <= 0xFF:
+        ap.error("--host must fit in one byte")
+    lo, sep, hi = a.ids.partition("-")
+    try:
+        first = int(lo, 0)
+        last = int(hi, 0) if sep else first
+    except ValueError:
+        ap.error("--ids requires a joint or an inclusive range, e.g. 1-7")
+    if not 1 <= first <= last <= 7:
+        ap.error("--ids requires an ascending range within 1-7")
+    ids = range(first, last + 1)
 
     s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
     s.bind((a.iface,))
@@ -91,6 +78,7 @@ def main():
         print(f"{JOINTS.get(m, f'id {m}'):<15} {fmt(pos, '12.4f'):>12} {deg:>9} "
               f"{fmt(row['zero_sta'], 'd'):>9} {fmt(row['add_offset'], '11.4f'):>11} {fmt(row['VBUS'], '8.2f'):>8}")
 
+    s.close()
     os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
     with open(a.log, "a") as f:
         f.write(json.dumps(record) + "\n")

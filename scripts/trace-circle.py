@@ -13,41 +13,27 @@ The gripper is kept level (J4 = J2 - J3), J5 = J6 = 0. The gripper motor (J7) is
 Control: RobStride MIT (type 1) on J1-J6 at 100 Hz, Seeed's gains, gravity feed-forward
 from the URDF model, and velocity feed-forward (v_des = dq_des/dt, scaled by --vel-ff; with
 v_des = 0 the motor's kd term brakes every motion and the joint lags by about kd*v/kp). Before enabling: every joint must be near rest (|q| < 4 deg) and in
-run_mode 0. Abort on any fault bit, missing replies, tracking error > --max-err-deg,
-temperature > 70 C, or Ctrl-C: the arm freezes (holds where it is), then returns slowly to
-its starting pose, then torque is ramped off on the hard stops. It never cuts torque in the
-air (J2/J3 have no brakes). The power switch is the only true emergency stop.
+run_mode 0. A normal interrupt requests a measured return to rest. With lost feedback,
+motor faults or unconfirmed release the drive state is unknown. Commands stop and
+torque may persist. J2/J3 have no brakes.
 """
 import argparse
 import math
 import os
 import signal
-import socket
-import struct
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import b601_kin as K  # noqa: E402
 
-CAN_EFF_FLAG, CAN_ERR_FLAG, CAN_EFF_MASK = 0x80000000, 0x20000000, 0x1FFFFFFF
-FRAME = struct.Struct("=IB3x8s")
-HOST = 0xFD
+from b601_can import Abort, Bus as MotorBus, DT, FeedbackFault, RATE
+from b601_motion import disable_confirmed, record_status, recover_motion
+
 IDS = [1, 2, 3, 4, 5, 6]
-LIM = [dict(p=4 * math.pi, v=50.0, t=36.0, kp=5000.0, kd=100.0)] * 3 + \
-      [dict(p=4 * math.pi, v=33.0, t=14.0, kp=500.0, kd=5.0)] * 3
 KP = [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]   # Seeed rebotarm_rs.yaml
 KD = [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
 FF_SCALE = [1.0, 0.95, 0.95, 0.885, 1.0, 1.0]  # Seeed gravity calibration 2026-07-17 (model scale k)
-FAULTS = {16: "under-voltage", 17: "over-current", 18: "over-temperature",
-          19: "encoder fault", 20: "stall/overload", 21: "uncalibrated"}
-RATE = 100.0
-DT = 1.0 / RATE
-STATE = {"last_pos": {}}  # most recent measured position per motor, for recovery
-
-
-class Abort(Exception):
-    pass
 
 
 # ---------------------------------------------------------------- planning
@@ -198,98 +184,13 @@ def preview(path, traj, q_rest, info, a):
 
 # ---------------------------------------------------------------- CAN
 
-def s16(x, xmax):
-    return int(round(max(-xmax, min(xmax, x)) / xmax * 32767)) + 32767
+class Bus(MotorBus):
+    active_ids = IDS
+    kp = KP
+    kd = KD
 
-
-def u16(x, xmax):
-    return int(round(max(0.0, min(xmax, x)) / xmax * 65535))
-
-
-class Bus:
     def __init__(self, iface):
-        self.s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
-        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
-        self.s.bind((iface,))
-        self.enabled = []
-
-    def send(self, cid, data):
-        self.s.send(FRAME.pack(CAN_EFF_FLAG | cid, 8, data))
-
-    def collect(self, want_type, motors, timeout):
-        """Gather one frame of want_type from each motor in motors. Returns {motor: (ident, data)}."""
-        got = {}
-        deadline = time.monotonic() + timeout
-        while len(got) < len(motors) and (left := deadline - time.monotonic()) > 0:
-            self.s.settimeout(left)
-            try:
-                rid, _, data = FRAME.unpack(self.s.recv(16))
-            except socket.timeout:
-                break
-            if rid & CAN_ERR_FLAG or not rid & CAN_EFF_FLAG:
-                continue
-            ident = rid & CAN_EFF_MASK
-            m = (ident >> 8) & 0xFF
-            if (ident >> 24) == 0x15 and m in motors:
-                fault, warn = struct.unpack("<II", data)
-                raise Abort(f"J{m} fault report: fault 0x{fault:08X} warning 0x{warn:08X}")
-            if (ident >> 24) == want_type and m in motors:
-                got[m] = (ident, data)
-        return got
-
-    def read_param(self, m, index, kind):
-        for _ in range(3):
-            self.send((0x11 << 24) | (HOST << 8) | m, struct.pack("<H6x", index))
-            r = self.collect(0x11, [m], 0.05).get(m)
-            if r and struct.unpack_from("<H", r[1])[0] == index:
-                if (r[0] >> 16) & 0xFF:
-                    raise Abort(f"J{m} rejected read of 0x{index:04X}")
-                if kind == "f32":
-                    return struct.unpack_from("<f", r[1], 4)[0]
-                if kind == "u32":
-                    return struct.unpack_from("<I", r[1], 4)[0]
-                return r[1][4]
-        raise Abort(f"J{m}: no reply reading 0x{index:04X}")
-
-    @staticmethod
-    def decode(m, ident, data):
-        bad = [n for b, n in FAULTS.items() if ident >> b & 1]
-        if bad:
-            raise Abort(f"J{m}: fault bits {', '.join(bad)}")
-        L = LIM[m - 1]
-        p, _, t, temp = struct.unpack(">HHHH", data)
-        return dict(mode=(ident >> 22) & 3, pos=(p - 32767) / 32767 * L["p"],
-                    tau=(t - 32767) / 32767 * L["t"], temp=temp / 10)
-
-    def mit_all(self, q_des, kp_scale, ff, v_des=None, motors=IDS):
-        """One control tick: command every motor, collect every status. Returns {m: status}."""
-        for m in motors:
-            self.send_mit(m, q_des[m - 1], kp_scale, ff[m - 1], v_des[m - 1] if v_des else 0.0)
-        got = self.collect(0x02, motors, 0.012)
-        missing = [m for m in motors if m not in got]
-        if missing:
-            raise Abort(f"no status reply from {', '.join(f'J{m}' for m in missing)}")
-        return {m: self.decode(m, *got[m]) for m in motors}
-
-    def send_mit(self, m, q, kp_scale, ff, v=0.0):
-        i = m - 1
-        L = LIM[i]
-        cid = (0x01 << 24) | (s16(ff, L["t"]) << 8) | m
-        self.send(cid, struct.pack(">HHHH", s16(q, L["p"]), s16(v, L["v"]),
-                                   u16(KP[i] * kp_scale, L["kp"]), u16(KD[i] * kp_scale, L["kd"])))
-
-    def enable(self, m):
-        self.send((0x03 << 24) | (HOST << 8) | m, bytes(8))
-        self.enabled.append(m)
-        r = self.collect(0x02, [m], 0.05).get(m)
-        if r is None:
-            raise Abort(f"J{m}: no reply to enable")
-        return self.decode(m, *r)
-
-    def disable(self, m):
-        self.send((0x04 << 24) | (HOST << 8) | m, bytes(8))
-        r = self.collect(0x02, [m], 0.05).get(m)
-        return None if r is None else (r[0] >> 22) & 3
+        super().__init__(iface, IDS, KP, KD)
 
 
 # ---------------------------------------------------------------- execution
@@ -306,28 +207,21 @@ def run(bus, traj, q_rest, a):
         stop["flag"] = True
     signal.signal(signal.SIGINT, on_sigint)
     max_err = math.radians(a.max_err_deg)
-    last = {m: q_rest[m - 1] for m in IDS}
+    bus.last_pos = {}
     worst = [0.0] * 6
     by_phase = {}
     cur = {"phase": "rest"}
     t_next = time.monotonic()
 
-    def tick(q_des, kp_scale, ff_scale, v_des=None, check_err=True):
+    def tick(q_des, kp_scale, ff_scale, v_des=None, returning=False):
         nonlocal t_next
         st = bus.mit_all(q_des, kp_scale, ff_for(q_des, ff_scale), v_des)
+        record_status(bus, st, q_des, max_err, returning=returning)
         for m, s in st.items():
-            last[m] = s["pos"]
-            STATE["last_pos"][m] = s["pos"]
             e = s["pos"] - q_des[m - 1]
             worst[m - 1] = max(worst[m - 1], abs(e))
             w = by_phase.setdefault(cur["phase"], [0.0] * 6)
             w[m - 1] = max(w[m - 1], abs(e))
-            if check_err and abs(e) > max_err:
-                raise Abort(f"J{m} tracking error {math.degrees(e):+.2f} deg")
-            if s["temp"] > 70:
-                raise Abort(f"J{m} temperature {s['temp']:.0f} C")
-            if s["mode"] != 2:
-                raise Abort(f"J{m} left run mode (mode {s['mode']})")
         t_next += DT
         now = time.monotonic()
         if now - t_next > 2 * DT:   # fell behind: don't rush to catch up
@@ -341,7 +235,7 @@ def run(bus, traj, q_rest, a):
         bus.collect(0x02, [m], 0.02)                # drain its status reply, if any
         st = bus.enable(m)
         if abs(st["pos"] - q_rest[m - 1]) > math.radians(1.0):
-            raise Abort(f"J{m}: motor reports {math.degrees(st['pos']):+.2f} deg, mechPos was "
+            raise FeedbackFault(f"J{m}: motor reports {math.degrees(st['pos']):+.2f} deg, mechPos was "
                         f"{math.degrees(q_rest[m - 1]):+.2f} deg")
     t_next = time.monotonic()
     tick(q_rest, 0.0, 0.0)
@@ -368,51 +262,12 @@ def run(bus, traj, q_rest, a):
     q_end = traj[-1][1]
     cur["phase"] = "release"
     for k in range(n, -1, -1):
-        tick(q_end, k / n, 0.0, check_err=False)
+        tick(q_end, k / n, 0.0, returning=True)
     return worst, by_phase
 
 
-def recover(bus, q_rest, reason):
-    """Freeze where the arm is, glide back to the starting pose, fade torque, disable."""
-    print(f"\nABORT: {reason}")
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # the recovery must not be interrupted half-way
-    try:
-        mot = list(bus.enabled)
-        if not mot:
-            return
-        q_now = [STATE["last_pos"].get(m, q_rest[m - 1]) for m in IDS]
-        print("  freezing at " + ", ".join(f"J{i + 1} {math.degrees(v):+.1f}" for i, v in enumerate(q_now)))
-        t = time.monotonic()
-        for _ in range(int(0.5 * RATE)):
-            try:
-                bus.mit_all(q_now, 1.0, ff_for(q_now, 1.0), motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-        dist = max(abs(q_now[i] - q_rest[i]) for i in range(6))
-        n = int(max(4.0, dist / 0.15) * RATE)
-        print(f"  returning to rest over {n / RATE:.0f} s")
-        for k in range(1, n + 1):
-            s = ease(k / n)
-            q = [q_now[i] + (q_rest[i] - q_now[i]) * s for i in range(6)]
-            try:
-                bus.mit_all(q, 1.0, ff_for(q, 1.0 - s), motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-        for k in range(int(RATE), -1, -1):
-            try:
-                bus.mit_all(q_rest, k / RATE, [0.0] * 6, motors=mot)
-            except Abort:
-                pass
-            t += DT
-            time.sleep(max(0.0, t - time.monotonic()))
-    finally:
-        for m in reversed(bus.enabled):
-            bus.disable(m)
-        print("  disabled " + ", ".join(f"J{m}" for m in reversed(bus.enabled)))
+def recover(bus, q_rest, reason, max_err_deg=3.0):
+    recover_motion(bus, q_rest, reason, math.radians(max_err_deg), ff_for, time)
 
 
 def main():
@@ -432,6 +287,11 @@ def main():
     ap.add_argument("-i", "--iface", default="can0")
     a = ap.parse_args()
 
+    for name in ("diameter", "rise", "forward", "move_s", "circle_s", "max_err_deg"):
+        if not math.isfinite(getattr(a, name)):
+            ap.error(f"--{name.replace('_', '-')} must be finite")
+    if min(a.move_s, a.circle_s) < DT or min(a.diameter, a.max_err_deg) <= 0:
+        ap.error("motion times must span at least one tick, diameter and error limit must be positive")
     if not 0.0 <= a.vel_ff <= 1.0:
         sys.exit("--vel-ff must be between 0 and 1")
     bus = None
@@ -477,13 +337,15 @@ def main():
 
     try:
         worst, by_phase = run(bus, traj, q_rest, a)
+        disable_confirmed(bus)
     except (Abort, OSError) as e:
-        recover(bus, q_rest, str(e))
+        try:
+            recover(bus, q_rest, e, a.max_err_deg)
+        except FeedbackFault as fault:
+            print(fault, file=sys.stderr)
         sys.exit(2)
-    for m in reversed(bus.enabled):
-        mode = bus.disable(m)
-        if mode != 0:
-            print(f"  WARNING: J{m} did not confirm disable")
+    finally:
+        bus.close()
     print("done; back at rest, J1-J6 disabled")
     print("  worst tracking error (deg):")
     for ph, w in by_phase.items():

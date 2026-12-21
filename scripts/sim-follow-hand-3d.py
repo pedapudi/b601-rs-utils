@@ -4,7 +4,7 @@
 ONE command runs everything:
   - The 3D MuJoCo rigid-body simulation is ALWAYS ON and follows your webcam hand immediately
     (even if no CAN adapter or robot is connected/powered).
-  - Clicking 'ARM REAL ROBOT' in the browser UI connects to the real B601-RS on --iface (can0),
+  - With --allow-hardware, clicking ARM in the browser UI connects to the B601-RS on --iface (can0),
     verifies rest pose & MIT run_mode, enables J1-J7, lifts off the stops, and gently interpolates
     (--engage-s 2.0 s) into the detected hand position. While armed, the solid 3D arm shows the
     real robot's live measured pose and the translucent cyan arm shows the always-on simulation.
@@ -237,7 +237,7 @@ class ViserScene:
         self.a = a
         self.ctrl = ctrl
         self.tutorial = tutorial
-        self.server = viser.ViserServer(host="0.0.0.0", port=port, verbose=False)
+        self.server = viser.ViserServer(host=fh.WEB_HOST, port=port, verbose=False)
         self.server.gui.configure_theme(
             control_layout="floating",
             control_width="medium",
@@ -306,10 +306,19 @@ class ViserScene:
         self.gui_status_html = self.server.gui.add_html(
             self._render_status_card("starting", "disarmed", "")
         )
-        self.btn_arm = self.server.gui.add_button("ARM", color="green")
-        self.btn_disarm = self.server.gui.add_button(
-            "DISARM (Return to Rest)", color="orange", visible=False
-        )
+        if ctrl.allow_hardware:
+            self.btn_arm = self.server.gui.add_button("ARM", color="green")
+            self.btn_disarm = self.server.gui.add_button(
+                "DISARM (Return to Rest)", color="orange", visible=False
+            )
+
+            @self.btn_arm.on_click
+            def _(_):
+                ctrl.request_arm()
+
+            @self.btn_disarm.on_click
+            def _(_):
+                ctrl.request_disarm()
 
         tab_group = self.server.gui.add_tab_group()
 
@@ -368,14 +377,6 @@ class ViserScene:
             _build_control_tab()
             _build_tutorial_tab()
 
-        @self.btn_arm.on_click
-        def _(_):
-            ctrl.request_arm()
-
-        @self.btn_disarm.on_click
-        def _(_):
-            ctrl.request_disarm()
-
         @self.chk_wrist.on_update
         def _(_):
             ctrl.set_wrist(self.chk_wrist.value)
@@ -416,6 +417,8 @@ class ViserScene:
             return "#fbbf24" if s == "paused" else "#38bdf8"
         if s == "disarmed":
             return "#64748b"
+        if s == "faulted":
+            return "#f87171"
         if s in ("connecting", "stiffening", "lifting", "ramping", "disarming", "releasing"):
             return "#fbbf24"
         return "#4ade80"
@@ -560,11 +563,13 @@ class ViserScene:
         if changed or force:
             self._last_sim_st, self._last_real_st, self._last_err = sim_st, real_st, real_err
             self.gui_status_html.content = self._render_status_card(sim_st, real_st, real_err)
-            is_disarmed = (real_st == "disarmed")
-            self.btn_arm.visible = is_disarmed
-            self.btn_arm.disabled = not is_disarmed
-            self.btn_disarm.visible = not is_disarmed
-            self.btn_disarm.disabled = real_st in ("disarmed", "disarming", "releasing")
+            if self.ctrl.allow_hardware or real_st == "faulted":
+                is_disarmed = real_st == "disarmed"
+                is_faulted = real_st == "faulted"
+                self.btn_arm.visible = is_disarmed or is_faulted
+                self.btn_arm.disabled = not is_disarmed
+                self.btn_disarm.visible = not is_disarmed
+                self.btn_disarm.disabled = is_disarmed or is_faulted or real_st in ("disarming", "releasing")
 
         sq6 = status_box.get("sim_q6")
         sq7 = status_box.get("sim_q7", 0.0)
@@ -668,7 +673,7 @@ class ScriptedVisionSource:
 def main():
     ap = fh.build_arg_parser()
     ap.description = __doc__
-    ap.add_argument("--port", type=int, default=8080, help="Viser 3D web UI port (default 8080)")
+    ap.add_argument("--port", type=int, default=8080, help=f"Viser 3D web UI port on {fh.WEB_HOST} (default 8080, use SSH port forwarding remotely)")
     ap.add_argument("--scripted", action="store_true",
                     help="use a built-in scripted hand motion instead of the webcam (headless self-test)")
     ap.add_argument("--no-viser", action="store_true", help="run MuJoCo physics without starting Viser")
@@ -679,6 +684,7 @@ def main():
     if not a.mode:
         sys.exit("error: --mode {pov,external} is required (or pass --list-cameras)")
     fh.resolve_args(a)
+    fh.validate_hardware_args(ap, a)
 
     urdf_path = ensure_urdf()
     use_gripper = not a.no_gripper
@@ -705,7 +711,8 @@ def main():
         "openness": 0.0,
         "q7_deg": 0.0,
     }
-    ctrl = fh.ArmControl(start_armed=a.auto_arm and not a.scripted, wrist_enabled=not a.no_wrist)
+    ctrl = fh.ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist,
+                         allow_hardware=a.allow_hardware)
     tutorial = fh.TutorialGuide(
         mode=a.mode, mirror=a.mirror, use_gripper=use_gripper,
         use_wrist=not a.no_wrist, active=bool(a.tutorial and not a.scripted),
@@ -713,7 +720,7 @@ def main():
     scene = None
     if not a.no_viser:
         scene = ViserScene(urdf_path, a.port, ws.bounds, a, ctrl, tutorial=tutorial)
-        print(f"Unified 3D Sim + Real-Robot UI open at http://0.0.0.0:{a.port}/")
+        print(f"3D Simulation UI open at http://{fh.WEB_HOST}:{a.port}/")
 
     sim_bus = MuJoCoBus(
         urdf_path,
@@ -725,7 +732,10 @@ def main():
         on_step=(lambda qpos: scene.update_robot(qpos, status_box)) if scene else None,
     )
     on_status = (lambda sb: scene.sync_status(sb)) if scene else None
-    make_real = lambda: fh.connect_real_bus(a.iface, active_ids, kp_list, kd_list, use_gripper)
+    make_real = None
+    if a.allow_hardware:
+        def make_real():
+            return fh.connect_real_bus(a.iface, active_ids, kp_list, kd_list, use_gripper)
 
     if a.scripted:
         vis = ScriptedVisionSource(duration=14.0)
@@ -736,7 +746,6 @@ def main():
             if scene:
                 scene.stop()
     else:
-        a.sim = True
         vis = fh.VisionThread(
             a,
             lambda: dict(status_box),

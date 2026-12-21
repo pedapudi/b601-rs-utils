@@ -27,6 +27,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from b601_sim import step_joint
+
 spec = importlib.util.spec_from_file_location("fh", os.path.join(HERE, "follow-hand.py"))
 fh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fh)
@@ -102,17 +104,10 @@ class Plant:
         for _ in range(SUB):
             for i in range(len(self.q)):
                 m = i + 1
-                tau = -g[i]
-                c = self.cmd[m]
-                if m in self.enabled and c:
-                    p, v, kp, kd, tff = c
-                    tau += kp * (p - self.q[i]) + kd * (v - self.v[i]) + tff
-                if abs(self.v[i]) < 1e-4 and abs(tau) <= COULOMB[i]:
-                    self.v[i] = 0.0
-                    continue
-                tau -= math.copysign(COULOMB[i], self.v[i] if abs(self.v[i]) >= 1e-4 else tau)
-                self.v[i] += tau / INERTIA[i] * h
-                self.q[i] += self.v[i] * h
+                command = self.cmd[m] if m in self.enabled else None
+                self.q[i], self.v[i] = step_joint(
+                    self.q[i], self.v[i], command, g[i], INERTIA[i], COULOMB[i], h,
+                )
                 if i in (1, 2) and self.q[i] < 0.0:
                     self.q[i], self.v[i] = 0.0, max(0.0, self.v[i])
                 if i == 3 and self.q[1] < 0.02 and self.q[2] < 0.02 and self.q[i] < self.j4_support:

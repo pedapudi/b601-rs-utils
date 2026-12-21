@@ -28,12 +28,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import b601_kin as K  # noqa: E402
 
 from b601_can import Abort, Bus as MotorBus, DT, FeedbackFault, RATE
+from b601_gravity import FF_SCALE as FF_SCALE, gravity_torques
 from b601_motion import disable_confirmed, record_status, recover_motion
 
 IDS = [1, 2, 3, 4, 5, 6]
 KP = [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]   # Seeed rebotarm_rs.yaml
 KD = [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
-FF_SCALE = [1.0, 0.95, 0.95, 0.885, 1.0, 1.0]  # Seeed gravity calibration 2026-07-17 (model scale k)
 
 
 # ---------------------------------------------------------------- planning
@@ -196,8 +196,7 @@ class Bus(MotorBus):
 # ---------------------------------------------------------------- execution
 
 def ff_for(q, scale):
-    g = K.gravity(q)
-    return [g[i] * FF_SCALE[i] * scale for i in range(6)]
+    return gravity_torques(q, scale)
 
 
 def run(bus, traj, q_rest, a):

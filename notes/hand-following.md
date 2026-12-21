@@ -2,6 +2,14 @@
 
 The webcam controls a simulated arm by default. Both browser previews listen on `127.0.0.1`. Physical hand following requires `--allow-hardware`. See [Hardware controls](#hardware-controls) before using that flag.
 
+## Gravity compensation
+
+The camera supplies pose targets. The CLI, browser previews and recovery loop calculate stock-arm gravity torque from the previous validated batch of measured J1–J6 angles. The torque ramps down near folded rest where the mechanical supports take the load. J7 receives zero gravity torque. The circle experiment still evaluates the same stock model at its planned angles for comparison with earlier runs.
+
+Physical feed-forward needs a complete, finite batch at most 100 ms old, measured from the start of the request. This additional check catches a stalled controller between batches. Each CAN batch still has a 10 ms exchange deadline. A rejected batch stops the stream and requires operator intervention. The stock model assumes the original unloaded gripper. Tool or payload changes require an updated mass model and independent verification.
+
+Gesture following retains position stiffness. See [hand guiding](hand-guiding.md) for the separate push-and-release experiment. Both changes have been checked in simulation only.
+
 ## Setup
 
 Run the idempotent setup script from the repo root (creates `.venv` via `uv`, installs dependencies, caches `hand_landmarker.task` and Seeed's `urdf/RS` meshes, and probes attached webcams + CAN):

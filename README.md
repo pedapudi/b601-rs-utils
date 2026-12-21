@@ -8,6 +8,7 @@ Run these from `~/git/b601-rs-utils` with Python 3.10 or newer on Linux. The com
 
 ```bash
 python3 -B -m unittest discover -s tests -v
+python3 -B scripts/hand-guide.py
 python3 -B scripts/sim-follow-hand.py
 python3 -B scripts/sim-trace-circle.py
 python3 -B scripts/trace-circle.py --plane front --dry-run
@@ -16,11 +17,16 @@ python3 -B scripts/move-joints.py release --dry-run 1 4
 
 The hand and circle harnesses use simulated joints. The 3D preview disables geometry contacts. These tests measure controller behavior, leaving physical clearance, contact force, tool accuracy and stop performance unverified.
 
+## Two gravity demos
+
+[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Its experimental hardware path requires independent support, local consent and a separate return command. Both changes have only been exercised offline.
+
 ## Which commands can reach the arm?
 
 | Script | CAN behavior |
 |---|---|
 | `follow-hand.py` and `sim-follow-hand-3d.py` | Simulate by default. Physical control requires `--allow-hardware`. A non-browser run of `follow-hand.py` with that flag starts motion after its startup checks. |
+| `hand-guide.py` | Simulates by default. Physical operation requires `--hardware`, a local hold-to-guide input and interactive confirmation. Read the [operating limits](notes/hand-guiding.md) first. |
 | `trace-circle.py` | Commands six motors unless given `--dry-run`. |
 | `move-joints.py` | Both move and release use CAN unless given `--dry-run`. They accept J1 and J4–J7. A successful move leaves those joints enabled and holding. |
 | `read-joints.py` | Sends parameter requests and appends a joint snapshot to the calibration log. |

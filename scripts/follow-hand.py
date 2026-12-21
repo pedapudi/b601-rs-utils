@@ -28,6 +28,8 @@ Control & safety:
     --clutch-timeout seconds out of view, the next steady hand re-anchors smoothly with no jump.
   - Hand following defaults to simulation. --allow-hardware permits CAN. Without a web
     preview this flag starts physical control immediately after startup checks.
+  - Gravity feed-forward uses the most recent complete measured arm pose. The lift and
+    return fade its torque in and out near rest, where the mechanical stops support the arm.
   - A normal quit requests a measured return to rest. If feedback fails, the controller
     stops transmitting. Torque may persist and the operator must check the arm.
 """
@@ -51,14 +53,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import b601_kin as K  # noqa: E402
 
 from b601_can import Abort, Bus, DT, FeedbackFault, HOST, LIM, RATE, s16
+from b601_gravity import FF_SCALE, measured_gravity_torques
 from b601_motion import disable_confirmed, record_status, recover_motion
+from b601_sim import step_joint
 
 WEB_HOST = "127.0.0.1"
 ARM_IDS = [1, 2, 3, 4, 5, 6]
 ALL_IDS = [1, 2, 3, 4, 5, 6, 7]
 KP_ARM = [50.0, 150.0, 150.0, 50.0, 50.0, 50.0]   # Seeed rebotarm_rs.yaml
 KD_ARM = [3.0, 10.0, 10.0, 5.0, 4.0, 4.0]
-FF_SCALE = [1.0, 0.95, 0.95, 0.885, 1.0, 1.0]     # Seeed gravity calibration 2026-07-17
+# Allow 100 ms between a physical status request and its use, including UI and
+# scheduling jitter at 100 Hz. A stalled loop must not reuse an old arm pose.
+GRAVITY_FEEDBACK_MAX_AGE = 0.1
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -2045,17 +2051,10 @@ class SimBus(Bus):
         for _ in range(sub):
             for i in range(len(self.q)):
                 m = i + 1
-                tau = -g[i]
-                c = self.cmd.get(m)
-                if m in self.enabled_set and c:
-                    p, v, kp, kd, tff = c
-                    tau += kp * (p - self.q[i]) + kd * (v - self.v[i]) + tff
-                if abs(self.v[i]) < 1e-4 and abs(tau) <= self.COULOMB[i]:
-                    self.v[i] = 0.0
-                    continue
-                tau -= math.copysign(self.COULOMB[i], self.v[i] if abs(self.v[i]) >= 1e-4 else tau)
-                self.v[i] += tau / self.INERTIA[i] * h
-                self.q[i] += self.v[i] * h
+                command = self.cmd.get(m) if m in self.enabled_set else None
+                self.q[i], self.v[i] = step_joint(
+                    self.q[i], self.v[i], command, g[i], self.INERTIA[i], self.COULOMB[i], h,
+                )
                 if i in (1, 2) and self.q[i] < 0.0:
                     self.q[i], self.v[i] = 0.0, max(0.0, self.v[i])
                 if i == 3 and self.q[1] < 0.02 and self.q[2] < 0.02 and self.q[i] < self.j4_support:
@@ -2104,12 +2103,21 @@ class SimBus(Bus):
         return got
 
 
-def ff_for(q6, scale, n_motors):
-    g = K.gravity(q6)
-    out = [g[i] * FF_SCALE[i] * scale for i in range(6)]
-    if n_motors > 6:
-        out.append(0.0)
-    return out
+def gravity_feed_forward(bus, scale, now):
+    # Simulation advances its plant alongside MIT commands, so wall-clock
+    # pauses do not age the simulated pose as they do on the physical arm.
+    max_age = GRAVITY_FEEDBACK_MAX_AGE if bus.s is not None else math.inf
+    return measured_gravity_torques(
+        getattr(bus, "last_pos", None), scale, len(bus.active_ids),
+        measured_at=getattr(bus, "last_pos_at", None), now=now, max_age=max_age,
+    )
+
+
+def control_tick(bus, q_des, kp_scale, ff_scale, max_err, v_des=None, *, returning=False):
+    now = time.monotonic()
+    ff = gravity_feed_forward(bus, ff_scale, now)
+    statuses = bus.mit_all(q_des, kp_scale, ff, v_des)
+    record_status(bus, statuses, q_des, max_err, returning=returning, measured_at=now)
 
 
 # ---------------------------------------------------------------- execution
@@ -2203,8 +2211,7 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
     def tick(q_des, kp_scale, ff_scale, v_des=None, returning=False):
         nonlocal t_next
         if bus is not None:
-            st = bus.mit_all(q_des, kp_scale, ff_for(q_des[:6], ff_scale, n_mot), v_des)
-            record_status(bus, st, q_des, max_err, returning=returning)
+            control_tick(bus, q_des, kp_scale, ff_scale, max_err, v_des, returning=returning)
             for m in ARM_IDS:
                 worst[m - 1] = max(worst[m - 1], abs(bus.last_pos[m] - q_des[m - 1]))
         t_next += DT
@@ -2253,6 +2260,9 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
             t_next = time.monotonic()
             return list(q_ready_nom), a.gripper_closed_rad, False
 
+        # Compute IK before enabling so planning cannot interrupt feedback.
+        lift = plan_line(q_start_vec[:6], ws.rest_tip, ws.ready_tip, a.move_s,
+                         delta_rest, [0.0] * 6, True, q7_s, a.gripper_closed_rad)
         bus.last_pos = {}
         for m in active_ids:
             bus.send_mit(m, q_start_vec[m - 1], 0.0, 0.0)
@@ -2286,8 +2296,6 @@ def run(bus, vision_source, q_rest, a, status_box=None, ctrl=None, start_armed=T
 
         if not cancelled:
             print("  lifting to ready pose ...")
-            lift = plan_line(q_start_vec[:6], ws.rest_tip, ws.ready_tip, a.move_s,
-                             delta_rest, [0.0] * 6, True, q7_s, a.gripper_closed_rad)
             prev_q = list(q_start_vec[:n_mot])
             for q6, q7, ffs in lift:
                 pq6, pq7, pst = step_preview()
@@ -2448,7 +2456,7 @@ def recover(bus, q_rest, a, reason):
     n = len(bus.active_ids)
     target = list(q_rest[:6]) + ([a.gripper_closed_rad] if n > 6 else [])
     recover_motion(bus, target, reason, math.radians(a.max_err_deg),
-                   lambda q, scale: ff_for(q[:6], scale, n), time)
+                   lambda _q, scale: gravity_feed_forward(bus, scale, time.monotonic()), time)
 
 
 def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
@@ -2501,13 +2509,12 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             sim_bus.send_mit(m, q_rest_sim[m - 1], 0.0, 0.0)
             sim_bus.collect(0x02, [m], 0.02)
             sim_bus.enable(m)
-        sim_bus.mit_all(q_rest_sim[:n_mot], 0.0, ff_for(q_rest_sim[:6], 0.0, n_mot))
+        control_tick(sim_bus, q_rest_sim[:n_mot], 0.0, 0.0, math.inf)
         n_sr = int(0.4 * RATE)
         t_next = time.monotonic()
         for k in range(1, n_sr + 1):
-            st = sim_bus.mit_all(q_rest_sim[:n_mot], k / n_sr, ff_for(q_rest_sim[:6], 0.0, n_mot))
-            for m, s in st.items():
-                sim_last[m] = s["pos"]
+            control_tick(sim_bus, q_rest_sim[:n_mot], k / n_sr, 0.0, math.inf)
+            sim_last.update(sim_bus.last_pos)
             t_next += DT
             time.sleep(max(0.0, t_next - time.monotonic()))
         delta_sim = [q_rest_sim[i] - q_line0[i] for i in range(6)]
@@ -2518,9 +2525,8 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         for q6, q7, ffs in lift_sim:
             q_des = q6 + ([q7] if use_gripper else [])
             v_des = [(q_des[i] - prev_sq[i]) / DT * a.vel_ff for i in range(n_mot)]
-            st = sim_bus.mit_all(q_des, 1.0, ff_for(q6, ffs, n_mot), v_des)
-            for m, s in st.items():
-                sim_last[m] = s["pos"]
+            control_tick(sim_bus, q_des, 1.0, ffs, math.inf, v_des)
+            sim_last.update(sim_bus.last_pos)
             prev_sq = q_des
             t_next += DT
             time.sleep(max(0.0, t_next - time.monotonic()))
@@ -2600,8 +2606,7 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             ctrl.clear_disarm()
 
     def step_real_mit(q_des, kp_scale, ff_scale, v_des=None, returning=False):
-        st = real_bus.mit_all(q_des, kp_scale, ff_for(q_des[:6], ff_scale, n_mot), v_des)
-        record_status(real_bus, st, q_des, max_err, returning=returning)
+        control_tick(real_bus, q_des, kp_scale, ff_scale, max_err, v_des, returning=returning)
         real_last.update(real_bus.last_pos)
         for m in ARM_IDS:
             real_worst[m - 1] = max(real_worst[m - 1], abs(real_last[m] - q_des[m - 1]))
@@ -2701,11 +2706,10 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         if sim_bus is not None:
             sq_des = sq6_des + ([sq7_des] if use_gripper else [])
             sv_des = [x * a.vel_ff for x in (sv6_des + ([sv7_des] if use_gripper else []))]
-            st_sim = sim_bus.mit_all(sq_des, 1.0, ff_for(sq6_des, 1.0, n_mot), sv_des)
-            for m, s in st_sim.items():
-                sim_last[m] = s["pos"]
-                if m <= 6:
-                    sim_worst[m - 1] = max(sim_worst[m - 1], abs(s["pos"] - sq_des[m - 1]))
+            control_tick(sim_bus, sq_des, 1.0, 1.0, math.inf, sv_des)
+            sim_last.update(sim_bus.last_pos)
+            for m in ARM_IDS:
+                sim_worst[m - 1] = max(sim_worst[m - 1], abs(sim_last[m] - sq_des[m - 1]))
         else:
             for i in range(6):
                 sim_last[i + 1] = sq6_des[i]
@@ -2721,6 +2725,14 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                     print("  ARM REAL ROBOT requested: connecting CAN & checking rest pose ...")
                     try:
                         real_bus, real_q_rest = make_real_bus()
+                        delta_r = [real_q_rest[i] - q_line0[i] for i in range(6)]
+                        # Plan before enabling, while no physical MIT stream is active.
+                        real_lift_pts = plan_line(
+                            real_q_rest[:6], ws.rest_tip, ws.ready_tip, a.move_s,
+                            delta_r, [0.0] * 6, True,
+                            real_q_rest[6] if use_gripper else a.gripper_closed_rad,
+                            a.gripper_closed_rad,
+                        )
                         real_last = {m: real_q_rest[m - 1] for m in active_ids}
                         real_bus.last_pos = {}
                         for m in active_ids:
@@ -2752,13 +2764,6 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                     real_release_k = real_stiff_k
                     real_state = "releasing"
                 elif real_stiff_k >= n_stiff:
-                    delta_r = [real_q_rest[i] - q_line0[i] for i in range(6)]
-                    real_lift_pts = plan_line(
-                        real_q_rest[:6], ws.rest_tip, ws.ready_tip, a.move_s,
-                        delta_r, [0.0] * 6, True,
-                        real_q_rest[6] if use_gripper else a.gripper_closed_rad,
-                        a.gripper_closed_rad,
-                    )
                     real_lift_idx = 0
                     real_lift_prev = list(real_q_rest[:n_mot])
                     real_state = "lifting"

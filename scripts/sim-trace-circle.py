@@ -23,6 +23,7 @@ spec = importlib.util.spec_from_file_location("tc", os.path.join(HERE, "trace-ci
 tc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tc)
 from b601_can import HOST, LIM, s16
+from b601_sim import step_joint
 
 K = tc.K
 
@@ -47,17 +48,10 @@ class Plant:
         for _ in range(SUB):
             for i in range(6):
                 m = i + 1
-                tau = -g[i]
-                c = self.cmd[m]
-                if m in self.enabled and c:
-                    p, v, kp, kd, tff = c
-                    tau += kp * (p - self.q[i]) + kd * (v - self.v[i]) + tff
-                if abs(self.v[i]) < 1e-4 and abs(tau) <= COULOMB[i]:
-                    self.v[i] = 0.0                                  # stuck (static friction)
-                    continue
-                tau -= math.copysign(COULOMB[i], self.v[i] if abs(self.v[i]) >= 1e-4 else tau)
-                self.v[i] += tau / INERTIA[i] * h
-                self.q[i] += self.v[i] * h
+                command = self.cmd[m] if m in self.enabled else None
+                self.q[i], self.v[i] = step_joint(
+                    self.q[i], self.v[i], command, g[i], INERTIA[i], COULOMB[i], h,
+                )
                 if i in (1, 2) and self.q[i] < 0.0:                  # J2/J3 lower hard stops
                     self.q[i], self.v[i] = 0.0, max(0.0, self.v[i])
                 # wrist rests on the arm's own links while folded (observed: J4 needs 0.05 N*m at rest)

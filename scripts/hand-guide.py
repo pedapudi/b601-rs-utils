@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Gravity-compensated hand guiding. Default: simulate a push followed by release."""
+import argparse
+import fcntl
+import importlib.util
+import math
+import os
+import struct
+import sys
+import termios
+import time
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+
+import b601_kin as kin
+from b601_can import DT, LIM, RATE, Abort, Bus, FeedbackFault
+from b601_gravity import FF_SCALE, gravity_torques, measured_gravity_torques
+from b601_motion import disable_confirmed, record_status
+
+DEADMAN_KEYS = {"gamepad-a": 0x130, "space": 57}  # Linux BTN_SOUTH / KEY_SPACE
+REST_LIMIT = math.radians(4)
+GUIDE_SECONDS = 15
+RAMP_TICKS = round(RATE)
+REJOIN_TICKS = round(3 * RATE)
+QUIET_TICKS = round(RATE)
+
+
+class Stationary:
+    """Require a full window of small encoder excursions and low reported speeds."""
+    def __init__(self):
+        self.positions = deque(maxlen=QUIET_TICKS)
+
+    def update(self, q, velocities, permitted=True):
+        # Wrist feedback can indicate 0.055 rad/s at rest. Independently watch the encoders.
+        if not permitted or any(abs(v) > 0.08 for v in velocities):
+            self.positions.clear()
+            return False
+        self.positions.append(q)
+        if len(self.positions) < QUIET_TICKS:
+            return False
+        return all(max(axis) - min(axis) < math.radians(0.25) for axis in zip(*self.positions))
+
+
+def announce(terminal, message):
+    try:
+        os.write(terminal, (message + "\n").encode())
+    except BlockingIOError:
+        pass  # A full terminal output queue must not suspend the control loop.
+
+
+def return_line(terminal):
+    # Linux canonical tty lines are capped at 4096 bytes, including the newline.
+    try:
+        line = os.read(terminal, 4096)
+    except BlockingIOError:
+        return None
+    if not line:
+        raise FeedbackFault("operator terminal disconnected")
+    return line.rstrip(b"\r\n")
+
+
+def load_trace():
+    spec = importlib.util.spec_from_file_location("trace_circle", Path(__file__).with_name("trace-circle.py"))
+    trace = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trace)
+    return trace
+
+
+def guidance_bounds(q, velocity, ready):
+    """Small local demonstration envelope, with clearance above the folded links."""
+    if any(not math.isfinite(v) for v in [*q, *velocity]):
+        raise FeedbackFault("non-finite guide feedback")
+    if max(map(abs, velocity)) > 0.5:
+        return "speed exceeded 0.5 rad/s"
+    for i, (angle, center, (lo, hi)) in enumerate(zip(q, ready, kin.LIMITS)):
+        if abs(angle - center) > math.radians(8) or not lo + 0.05 < angle < hi - 0.05:
+            return f"J{i + 1} at guide boundary"
+    if kin.tip(q)[2] < kin.tip([0.0] * 6)[2] + 0.02:
+        return "tip approached folded height"
+    return None
+
+
+def support_bias(ready, positions, gains):
+    """Transfer the stationary holding effort when the position spring goes away.
+
+    Keep the correction within one stock calibration adjustment in either
+    direction. In particular, never transfer J1, J5 or J6 stiction to the guide.
+    """
+    mean = [math.fsum(axis) / len(positions) for axis in zip(*positions)]
+    residual = [k * (goal - actual) for k, goal, actual in zip(gains, ready, mean)]
+    limits = [abs((1 - scale) * g) for scale, g in zip(FF_SCALE, kin.gravity(mean))]
+    return [max(-limit, min(limit, value)) for value, limit in zip(residual, limits)]
+
+
+class GuideBus(Bus):
+    @staticmethod
+    def decode(m, ident, data):
+        st = Bus.decode(m, ident, data)
+        raw_v = struct.unpack_from(">H", data, 2)[0]
+        st["vel"] = (raw_v - 32767) / 32767 * LIM[m - 1]["v"]
+        return st
+
+
+def key_bit(device, request, key):
+    # Poll only a capability/status bitmap. Never read or retain input events.
+    bits = bytearray(96)
+    fcntl.ioctl(device, request, bits, True)
+    return bool(bits[key // 8] & (1 << (key % 8)))
+
+
+def held(device, key):
+    return key_bit(device, 0x80604518, key)  # EVIOCGKEY(96)
+
+
+def short_lift(trace, rest):
+    args = SimpleNamespace(plane="front", forward=0.05, rise=0.05, diameter=0.10,
+                           move_s=5.0, circle_s=DT, to_start_only=True)
+    path, info = trace.plan(rest, args)
+    problems, *_ = trace.check(path, rest, info, args)
+    if problems:
+        raise Abort(problems[0])
+    return path
+
+
+def preflight(bus):
+    ids = bus.active_ids
+    rest = [bus.read_param(m, 0x7019, "f32") for m in ids]
+    if not all(math.isfinite(q) and abs(q) <= REST_LIMIT for q in rest) or any(
+            bus.read_param(m, 0x7005, "u8") for m in ids):
+        raise Abort("start with J1–J6 folded on the stops in MIT mode")
+    jaw = bus.read_param(7, 0x7019, "f32")
+    if not math.isfinite(jaw) or abs(jaw) > 0.15:
+        raise Abort("close and unload the stock gripper before starting")
+    # A zero filtered current is a necessary check on this installation. The
+    # run-mode parameter alone only selects the control law.
+    if any(bus.read_param(m, 0x701A, "f32") != 0 for m in [*ids, 7]):
+        raise Abort("unexpected motor current at folded rest")
+    return rest
+
+
+def run_hardware(bus, button, key, terminal, trace):
+    ids = bus.active_ids
+    preflight(bus)
+    print("Drive communication timeouts (50 µs/count, zero retains command):",
+          [bus.read_param(m, 0x7028, "u32") for m in ids])
+    if held(button, key) or input("With arm clear for lift, type LIFT: ") != "LIFT":
+        raise Abort("lift cancelled")
+    rest = preflight(bus)
+    path = short_lift(trace, rest)
+    ready = next(q for phase, q, _ in path if phase == "hold")
+    # Check the entire group before enabling even the first joint.
+    resting = bus.mit_all(rest, 0.0, [0.0] * len(ids))
+    for m in ids:
+        status = resting[m]
+        if (status["mode"] != 0 or not status["temp"] <= 70
+                or not abs(status["pos"] - rest[m - 1]) <= math.radians(1)):
+            raise FeedbackFault(f"J{m} disabled rest not confirmed")
+    if held(button, key):
+        raise Abort("release the guide control before lift")
+    st = {}
+    sampled = None
+    deadline = time.monotonic()
+    for m in ids:
+        status = bus.enable(m)
+        if abs(status["pos"] - rest[m - 1]) > math.radians(1):
+            raise FeedbackFault(f"J{m} enable pose disagrees with mechPos")
+
+    def consent():
+        try:
+            return held(button, key)
+        except OSError:
+            # A disconnected controller releases consent. The terminal can still authorize return.
+            return False
+
+    def pose():
+        return [st[m]["pos"] for m in ids]
+
+    def speeds():
+        return [st[m]["vel"] for m in ids]
+
+    bias = [0.0] * 6
+
+    def tick(target, spring, damping, ff_scale, transfer=0.0):
+        nonlocal st, sampled, deadline
+        now = time.monotonic()
+        if sampled is not None and now - sampled > 4 * DT:
+            raise FeedbackFault("control feedback expired")
+        ff = measured_gravity_torques(getattr(bus, "last_pos", {}), ff_scale, 6,
+                                     measured_at=sampled, now=now, max_age=4 * DT)
+        ff = [g + transfer * b for g, b in zip(ff, bias)]
+        bus.kp = [v * spring for v in trace.KP]
+        bus.kd = [v * damping for v in trace.KD]
+        st = bus.mit_all(target, 1.0, ff)
+        sampled = now
+        record_status(bus, st, target, math.radians(3), measured_at=sampled)
+        if any(not math.isfinite(v) or abs(v) > 0.8 for v in speeds()):
+            raise FeedbackFault("invalid or excessive joint speed")
+        deadline = max(deadline + DT, time.monotonic())
+        time.sleep(max(0, deadline - time.monotonic()))
+
+    tick(rest, 0.0, 0.0, 0.0)
+    for n in range(1, RAMP_TICKS + 1):
+        tick(rest, n / RAMP_TICKS, n / RAMP_TICKS, 0)
+    stationary = Stationary()
+    quiet = False
+    for phase, q, ff in path:
+        if phase == "return":
+            break
+        tick(q, 1, 1, ff)
+        if phase == "hold":
+            quiet = stationary.update(pose(), speeds())
+    if quiet:
+        # Learn only during the unloaded ready hold, before inviting contact.
+        bias = support_bias(ready, stationary.positions, trace.KP)
+        announce(terminal, "Ready. Release then hold the guide control. Release it to capture the pose.")
+    else:
+        announce(terminal, "Ready pose did not settle. Skipping hand guiding.")
+    wait_start = time.monotonic()
+    released = False
+    while quiet and time.monotonic() - wait_start < GUIDE_SECONDS:
+        pressed = consent()
+        if pressed and released:
+            break
+        released |= not pressed
+        tick(ready, 1, 1, 1)
+    else:
+        released = False
+    start = time.monotonic()
+    spring = 1.0
+    transfer = 0.0
+    while released and consent() and time.monotonic() - start < GUIDE_SECONDS:
+        reason = guidance_bounds(pose(), speeds(), ready)
+        if reason:
+            announce(terminal, reason)
+            break
+        spring = max(0.0, spring - DT)
+        # While fading the spring, follow the measured position so no old target pulls back.
+        transfer = 1.0
+        tick(pose(), spring, 1, 1, transfer)
+    capture = pose()
+    termios.tcflush(terminal, termios.TCIFLUSH)
+    announce(terminal, "Holding here. Release the control, clear hands and path, then type RETURN.")
+    stationary = Stationary()
+    while True:
+        spring = min(1, spring + DT)
+        tick(capture, spring, 1, 1, transfer)
+        quiet = stationary.update(pose(), speeds(), not consent())
+        line = return_line(terminal)
+        if line is not None:
+            if line == b"RETURN" and quiet and spring == 1:
+                reason = guidance_bounds(pose(), speeds(), ready)
+                if reason is None:
+                    break
+                announce(terminal, f"Return blocked: {reason}. Hold retained; use independent support.")
+                continue
+            announce(terminal, "Release the control and wait until stationary for a second, then type RETURN.")
+    # Rejoin the validated lift endpoint before replaying its checked Cartesian descent.
+    origin = pose()
+    if guidance_bounds(origin, speeds(), ready):
+        raise Abort("outside local return envelope; operator intervention required")
+    for k in range(1, REJOIN_TICKS + 1):
+        s = trace.ease(k / REJOIN_TICKS)
+        q = [a + (b - a) * s for a, b in zip(origin, ready)]
+        if guidance_bounds(q, [0.0] * 6, ready):
+            raise Abort("return path leaves local guide envelope")
+        tick(q, 1, 1, 1, transfer * (1 - s))
+    for phase, q, ff in path:
+        if phase == "return":
+            tick(q, 1, 1, ff)
+    for k in range(RAMP_TICKS, -1, -1):
+        tick(rest, k / RAMP_TICKS, k / RAMP_TICKS, 0)
+    # Keep observing at zero effort while the folded links settle on their supports.
+    stationary = Stationary()
+    for _ in range(3 * QUIET_TICKS):
+        tick(rest, 0, 0, 0)
+        if stationary.update(pose(), speeds(), max(map(abs, pose())) <= REST_LIMIT):
+            break
+    else:
+        raise FeedbackFault("stationary folded rest not confirmed before disable")
+    disable_confirmed(bus)
+
+
+def simulate():
+    trace = load_trace()
+    path = short_lift(trace, [0.0] * 6)
+    q = list(next(q for phase, q, _ in path if phase == "hold"))
+    ready = list(q)
+    v = [0.0] * 6
+    # Illustrative diagonal inertia; the gravity load is evaluated separately from the command.
+    inertia = [0.8, 1.0, 0.6, 0.18, 0.14, 0.12]
+    peak = 0.0
+    for k in range(400):
+        t = k * DT
+        pos = dict(enumerate(q, 1))
+        ff = measured_gravity_torques(pos, 1, 6, measured_at=t, now=t, max_age=DT)
+        load = gravity_torques(q)
+        for i in range(6):
+            push = 1.0 if i == 2 and t < 0.5 else 0.0
+            v[i] += DT * (ff[i] - load[i] + push - trace.KD[i] * v[i]) / inertia[i]
+            q[i] += DT * v[i]
+        peak = max(peak, abs(v[2]))
+        reason = guidance_bounds(q, v, ready)
+        if reason:
+            raise Abort(reason)
+    print(f"Offline push/release: J3 moved {math.degrees(q[2]-ready[2]):.2f} deg; "
+          f"peak speed {peak:.3f} rad/s; final speed {v[2]:.6f} rad/s.")
+    return q[2] - ready[2], peak, v[2]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hardware", action="store_true")
+    parser.add_argument("--iface", default="can0")
+    parser.add_argument("--deadman", help="local Linux evdev input device path")
+    parser.add_argument("--deadman-key", choices=DEADMAN_KEYS, default="gamepad-a",
+                        help="hold gamepad A (default) or keyboard Space for guide consent")
+    a = parser.parse_args(argv)
+    if not a.hardware:
+        simulate()
+        return 0
+    if not a.deadman or not sys.stdin.isatty():
+        parser.error("--hardware needs an interactive terminal and --deadman /dev/input/eventN")
+    bus = None
+    try:
+        with open(a.deadman, "rb", buffering=0) as button:
+            key = DEADMAN_KEYS[a.deadman_key]
+            if not key_bit(button, 0x80604521, key):  # EVIOCGBIT(EV_KEY, 96)
+                raise Abort(f"device does not support selected control {a.deadman_key}")
+            if held(button, key):
+                raise Abort("release guide control before startup")
+            terminal = os.open(os.ttyname(sys.stdin.fileno()), os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)
+            try:
+                if not termios.tcgetattr(terminal)[3] & termios.ICANON:
+                    raise Abort("use a line-oriented interactive terminal")
+                trace = load_trace()
+                bus = GuideBus(a.iface, trace.IDS, trace.KP, trace.KD)
+                run_hardware(bus, button, key, terminal, trace)
+            finally:
+                os.close(terminal)
+            print("Returned to rest and confirmed J1–J6 disabled.")
+    except (Abort, OSError, EOFError, KeyboardInterrupt) as exc:
+        print(f"Stopped: {exc or 'interrupted'}", file=sys.stderr)
+        if bus and bus.enabled:
+            print(f"Unconfirmed drives {bus.enabled}. Torque may persist or the arm may drop. "
+                  "Support the arm using the prepared independent means.", file=sys.stderr)
+        return 2
+    finally:
+        if bus:
+            bus.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,8 +4,12 @@ import math
 from b601_can import Abort, DT, FeedbackFault, RATE
 
 
-def record_status(bus, statuses, q, max_err, *, returning=False):
-    """Keep one complete measured pose, including the tick that tripped tracking."""
+def record_status(bus, statuses, q, max_err, *, returning=False, measured_at=None):
+    """Keep one complete measured pose, including the tick that tripped tracking.
+
+    When supplied, measured_at is the monotonic start time of the feedback request.
+    """
+    bus.last_pos_at = None
     if set(statuses) != set(bus.active_ids):
         raise FeedbackFault("incomplete motor status")
     for m, s in statuses.items():
@@ -16,6 +20,7 @@ def record_status(bus, statuses, q, max_err, *, returning=False):
         if s["mode"] != 2:
             raise FeedbackFault(f"J{m} left run mode (mode {s['mode']})")
     bus.last_pos = {m: s["pos"] for m, s in statuses.items()}
+    bus.last_pos_at = measured_at
     for m, pos in bus.last_pos.items():
         # The gripper may be holding an object. Its position can differ from demand.
         if m <= 6 and abs(pos - q[m - 1]) > max_err:
@@ -54,8 +59,9 @@ def recover_motion(bus, target, reason, max_err, feed_forward, clock):
 
         def tick(q, gain, ff):
             nonlocal t
+            measured_at = clock.monotonic()
             statuses = bus.mit_all(q, gain, feed_forward(q, ff))
-            record_status(bus, statuses, q, max_err, returning=True)
+            record_status(bus, statuses, q, max_err, returning=True, measured_at=measured_at)
             t += DT
             now = clock.monotonic()
             t = max(t, now)

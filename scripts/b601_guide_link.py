@@ -77,10 +77,13 @@ class Link:
                 self._drop()
         if self.peer is not None:
             # A second operator can see the current state but cannot take the lease.
+            message = f"Another operator is connected. Controller is {self.state} ({policy})."
+            if snapshot is not None:
+                message += " Showing the last inspection."
             try:
                 peer.send(json.dumps({
                     "id": 1, "state": "busy",
-                    "message": f"Another operator is connected. Controller is {self.state} ({policy}).",
+                    "message": message,
                     "status": snapshot if snapshot is not None else telemetry(st),
                 }, allow_nan=False).encode())
             except (OSError, ValueError):
@@ -155,7 +158,7 @@ class Link:
                 prompt = {"id": self.seq, "state": state, "message": self.message}
                 if self.lost:
                     prompt["recovery"] = True
-                if self.want_status:
+                if self.want_status and (snapshot is not None or st):
                     prompt["status"] = snapshot if snapshot is not None else telemetry(st)
                 self.peer.send(json.dumps(prompt, allow_nan=False).encode())
                 self.pending = now, state

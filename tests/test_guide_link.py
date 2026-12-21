@@ -200,6 +200,7 @@ class SessionTest(unittest.TestCase):
         self.assertIn("operator return", operator.history)
         self.assertNotIn("automatic return", operator.history)
         self.assertIn("link lost, zero stiffness ticks 20", operator.history)
+        self.assertEqual(operator.message, "Guiding ended (link lost).")
         self.assertFalse(self.bus.enabled)
 
     def test_precleared_return_does_not_require_ssh(self):

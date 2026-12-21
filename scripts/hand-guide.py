@@ -360,7 +360,9 @@ def ssh_guide(link, tick, state, ready, quiet, trace):
                     link.message = "Use guide off before return."
             capture = state()[0]
             link.history.append(f"{reason}, zero stiffness ticks {zero_ticks}")
-            link.message = f"{reason}. Capturing measured pose."
+            # The operator may reconnect after capture has already completed.
+            # The phase in the prompt is live, this message explains the event.
+            link.message = f"Guiding ended ({reason})."
             # Preserve the previous torque on an early OFF. Blend any remaining
             # spring target into the captured pose as stiffness comes back.
             for i in range(1, RAMP_TICKS + 1):

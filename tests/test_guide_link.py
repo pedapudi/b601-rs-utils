@@ -1,0 +1,168 @@
+"""Offline SSH link, consent expiry, and complete measured guide sessions."""
+import json
+import socket
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import b601_guide_link as protocol
+from test_hand_guide import Clock, FakeBus, guide
+
+
+class ProtocolTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        listener.bind("")
+        listener.listen(1)
+        listener.setblocking(False)
+        server, self.peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(self.peer.close)
+        self.addCleanup(listener.close)
+        self.addCleanup(server.close)
+        self.peer.settimeout(1)
+        self.link = protocol.Link(listener, server, False)
+        timer = patch.object(protocol, "time", self.clock)
+        timer.start()
+        self.addCleanup(timer.stop)
+
+    def test_stale_ack_cannot_extend_consent(self):
+        self.link.poll("guiding", {})
+        token = json.loads(self.peer.recv(1024))
+        self.clock.sleep(protocol.LEASE)
+        self.peer.send(json.dumps({"id": token["id"], "command": "guide on"}).encode())
+        self.assertEqual(self.link.poll("guiding", {}), "")
+        self.assertTrue(self.link.lost)
+        self.assertIsNone(self.link.peer)
+
+    def test_no_queue_across_states_or_replayed_ids(self):
+        self.link.poll("lifting", {})
+        self.peer.recv(1024)
+        self.peer.send(b'{"id":1,"command":"guide on"}')
+        self.assertEqual(self.link.poll("ready", {}), "")
+        self.link.poll("ready", {})
+        self.peer.recv(1024)
+        self.peer.send(b'{"id":1,"command":"guide on"}')
+        self.assertEqual(self.link.poll("ready", {}), "")
+        self.assertTrue(self.link.lost)
+
+    def test_connection_lost_before_enable(self):
+        self.peer.close()
+        with self.assertRaisesRegex(RuntimeError, "lost connection"):
+            self.link.confirm_before_enable()
+
+    def test_reconnect_does_not_reset_permission(self):
+        self.link.poll("ready", {})
+        self.peer.close()
+        self.link.poll("ready", {})
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as new:
+            new.settimeout(1)
+            new.connect(self.link.listener.getsockname())
+            self.link.poll("holding", {})
+            self.addCleanup(self.link.peer.close)
+            prompt = json.loads(new.recv(1024))
+            self.assertEqual(prompt["state"], "holding")
+            self.assertTrue(self.link.lost)
+
+
+class Operator:
+    """Scripted operator for the robot-local loop. No transport or hardware."""
+    def __init__(self, drop=None, auto=False):
+        self.return_on_loss = auto
+        self.lost = False
+        self.drop = drop
+        self.history = []
+        self.phases = []
+        self.ticks = 0
+
+    def confirm_before_enable(self):
+        if self.drop == "checking":
+            raise RuntimeError("link lost before enable")
+
+    def poll(self, state, _st):
+        if not self.phases or self.phases[-1] != state:
+            self.phases.append(state)
+            self.ticks = 0
+        self.ticks += 1
+        if state == self.drop and self.ticks == 20:
+            self.lost = True
+        if self.lost and self.return_on_loss:
+            return ""
+        if state == "ready" and self.ticks == 25:
+            return "guide on"
+        if state == "guiding" and self.ticks == 45 and not self.lost:
+            return "guide off"
+        if state == "holding" and self.ticks == 140:
+            return "return"
+        return ""
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.bus = FakeBus()
+        self.clock = Clock()
+        self.trace = guide.load_trace()
+
+    def session(self, operator):
+        original = self.clock.sleep
+
+        def advance(seconds):
+            original(seconds)
+            if self.clock.t > 40:
+                self.fail(f"stuck in {operator.phases}")
+
+        self.clock.sleep = advance
+        with patch.object(guide, "time", self.clock):
+            guide.run_hardware(self.bus, None, None, None, self.trace, link=operator)
+
+    def test_explicit_guide_off_and_checked_return(self):
+        operator = Operator()
+        self.session(operator)
+        self.assertIn("guide off, zero stiffness ticks 45", operator.history)
+        self.assertIn("operator return", operator.history)
+        self.assertIn("checking return", operator.phases)
+        self.assertTrue(any(kp == [0]*6 and kd == self.trace.KD and abs(ff[2]) > 1
+                            for _, kp, kd, ff in self.bus.commands))
+        self.assertFalse(self.bus.enabled)
+
+    def test_disconnect_during_guide_with_no_clearance_waits_for_authorization(self):
+        operator = Operator(drop="guiding")
+        self.session(operator)
+        self.assertIn("operator return", operator.history)
+        self.assertNotIn("automatic return", operator.history)
+        self.assertIn("link lost, zero stiffness ticks 20", operator.history)
+        self.assertFalse(self.bus.enabled)
+
+    def test_precleared_return_does_not_require_ssh(self):
+        for phase in ("lifting", "softening", "guiding", "capturing", "returning"):
+            with self.subTest(phase=phase):
+                self.bus = FakeBus()
+                self.clock = Clock()
+                operator = Operator(drop=phase, auto=True)
+                self.session(operator)
+                self.assertTrue(operator.lost)
+                self.assertIn("automatic return" if phase != "returning" else "operator return",
+                              operator.history)
+                self.assertFalse(self.bus.enabled)
+                if phase in ("lifting", "softening"):
+                    self.assertNotIn("guiding", operator.phases)
+
+    def test_loss_before_enable_and_feedback_loss_fail_closed(self):
+        with self.assertRaisesRegex(RuntimeError, "before enable"):
+            self.session(Operator(drop="checking", auto=True))
+        self.assertFalse(self.bus.enabled)
+        mit = self.bus.mit_all
+
+        def exchange(*args):
+            if len(self.bus.commands) == 1030:
+                raise guide.FeedbackFault("lost status")
+            return mit(*args)
+
+        self.clock = Clock()
+        with patch.object(self.bus, "mit_all", exchange), self.assertRaisesRegex(guide.FeedbackFault, "lost status"):
+            self.session(Operator(drop="guiding", auto=True))
+        self.assertFalse(self.bus.disabled)
+        self.assertTrue(self.bus.enabled)

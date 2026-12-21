@@ -19,14 +19,14 @@ The hand and circle harnesses use simulated joints. The 3D preview disables geom
 
 ## Two gravity demos
 
-[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Its experimental hardware path requires independent support, local consent and a separate return command. The measured-angle control loop completed [supervised lifts and a half-stiffness hold on Bragg](notes/gravity-trials-2026-12-21.md). Free hand guiding still needs physical validation.
+[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Physical guiding requires independent support and a supervisor at the cutoff. The SSH controller offers a hands-off trial with explicit permission to return on link loss. The measured-angle control loop completed [supervised lifts and a half-stiffness hold on Bragg](notes/gravity-trials-2026-12-21.md). Free hand guiding still needs physical validation.
 
 ## Which commands can reach the arm?
 
 | Script | CAN behavior |
 |---|---|
 | `follow-hand.py` and `sim-follow-hand-3d.py` | Simulate by default. Physical control requires `--allow-hardware`. A non-browser run of `follow-hand.py` with that flag starts motion after its startup checks. |
-| `hand-guide.py` | Simulates by default. Physical operation requires `--hardware`, a local hold-to-guide input and interactive confirmation. Read the [operating limits](notes/hand-guiding.md) first. |
+| `hand-guide.py` | Simulates by default. Physical operation requires `--hardware` and either a local input device or the [SSH controller](notes/hand-guiding.md#control-over-ssh). Read the operating limits before lifting. |
 | `trace-circle.py` | Commands six motors unless given `--dry-run`. |
 | `move-joints.py` | Both move and release use CAN unless given `--dry-run`. They accept J1 and J4–J7. A successful move leaves those joints enabled and holding. |
 | `read-joints.py` | Sends parameter requests and appends a joint snapshot to the calibration log. |

@@ -29,7 +29,38 @@ In the coupled model, removing the spring without transferring support initially
 
 The [friction solver documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#noslip-friction-slip-suppression) explains slow slip under soft constraints and the optional NoSlip pass. Both cases retain the same controller checks. The default model's release fault is still a failure to complete the procedure. A passing fault-handling test means the software detected it. **The new mode has no physical hand-guiding validation.** Before human contact, verify free drift, capture, release, independent support and stopping on the actual setup with no one in the workspace.
 
-## Hardware operation
+## Control over SSH
+
+From the workstation checkout, try the coupled command sequence over a real SSH connection with the lightweight simulated arm first. Bragg needs the checkout in `~/git/b601-rs-utils`, its Python environment and working noninteractive SSH authentication.
+
+```bash
+python3 scripts/hand-guide.py --ssh-control bragg.lan --return-on-loss
+```
+
+The workstation runs the interactive client. SSH carries commands and feedback. Bragg runs an independent process that owns the CAN loop and handles link loss. The SSH mode does not read a keyboard device on Bragg. The local keyboard and gamepad mode remains available separately.
+
+**Adding `--hardware` enables a physical session.** Keep a supervisor beside the independent cutoff, secure the base, arrange independent support for the unbraked links, use only the stock closed empty gripper, and clear the entire swept area and fall zone. Start folded with every drive disabled. Use a single CAN controller. For hands-off trials with automatic return, keep everyone clear throughout the entire session including after a disconnect.
+
+| Command | Effect |
+|---|---|
+| `status` | Report current state and available angles, torque and temperature. An idle session has no motor data. |
+| `lift` | From idle, check the arm, validate the path, require another SSH round trip and lift 50 mm up and forward. |
+| `guide on` | From stationary ready, fade stiffness to zero over one second, retain damping and add the bounded holding bias. |
+| `guide off` | During the fade or guiding, capture the measured pose and restore stiffness over one second. |
+| `return` | Once holding steady for a second and visually clear, check the rejoin path, descend, fade gains, check folded stability and confirm disable. From idle this ends without commanding the arm. |
+
+Type commands one at a time after seeing the corresponding state. One guide interval is permitted per lift. An automatic end to guiding also captures the pose. A guide time limit, a boundary or a disconnect never authorizes a second guide interval. A new session starts from folded rest.
+
+### What happens when SSH fails
+
+- With **`--return-on-loss`**, authorizing the lift also authorizes the checked descent on disconnect. This mode assumes the operator keeps the whole work area clear. It has no sensor to verify human clearance. The guide interval lasts at most two seconds including the fade, bounding free motion to about one second for commissioning. An encoder change over 1° from the pre-guide position requests capture early. This limit detects departure from the short stationary test before reaching the 8° guide envelope. It cannot bound physical stopping distance.
+- Without that flag, losing the link ends guiding and requests a local hold. Someone could still be touching the arm. Reconnect using the same command with `--attach`, omitting `--return-on-loss`. Check the status and clearance, then request `return`. An existing policy cannot be changed on reconnect. The default guide interval is limited to 15 seconds.
+- Replies to single outstanding requests normally arrive at 10 Hz. EOF or an unanswered request for 0.5 s ends permission to guide. A lost connection before the final lift check cancels startup. After enable, an authorized lift completes locally. Return requires healthy feedback, a stable pose and an in-bounds rejoin. An already committed return continues without SSH. If the checks fail, the controller can remain holding or report a fault. Use independent support and the physical cutoff as needed.
+- The function of the heartbeat is to detect a missing operator client. It cannot detect operator absence, a stalled motor process, loss of power, or loss of CAN. The software controls have no safety rating. Never treat Ctrl-C, a broken connection, or terminal silence as a confirmed stop.
+
+The worker uses a same-user Linux abstract socket for reconnects and does not open a network port. It runs outside the SSH session's process group. The host must allow user processes to continue after logout. No permanent service is installed. After a session ends, check `~/.local/state/b601-rs-utils/last-guide-hardware.json` on Bragg for its result and completion timestamp. Simulations use `last-guide-simulation.json`. A prior result can still exist while a new session is running. Verify the timestamp and final drive state before approaching.
+
+## Direct operation with a local input device
 
 The experimental hardware entry point requires Linux, the correctly zeroed stock closed, empty gripper, the arm physically seated at folded rest, a local Linux gamepad or keyboard and a line-oriented interactive terminal. Arrange independent support for the unbraked shoulder and elbow and an independent means of stopping the machine. Keep people clear of the moving links and pinch points during automatic motion. A second operator can handle the controls. The selected button or key is a software enable, with no safety rating.
 

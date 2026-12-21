@@ -10,6 +10,7 @@ import sys
 import termios
 import time
 from collections import deque
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -160,13 +161,173 @@ def preflight(bus):
     return rest
 
 
-def run_hardware(bus, button, key, terminal, trace):
+def remote_session(link, hardware):
+    trace = load_trace()
+    link.message = ("Physical arm." if hardware else "Simulated arm.") + (
+        " Hands OFF. Keep clear for automatic return on link loss." if link.return_on_loss
+        else " Link loss requests hold. Reconnect to return.")
+    while not link.lost:
+        command = link.poll("idle", {})
+        if command == "lift":
+            break
+        if command == "return":
+            return "Ended before lift. No motor commands."
+        time.sleep(DT)
+    else:
+        return "Disconnected before lift. No motor commands."
+
+    if hardware:
+        for table in Path("/proc/net/can").glob("rcvlist_*"):
+            listing = table.read_text()
+            if "(can0: no entry)" not in listing or "(any: no entry)" not in listing:
+                raise Abort("another CAN receiver is active")
+        bus = GuideBus("can0", trace.IDS, trace.KP, trace.KD)
+    else:
+        spec = importlib.util.spec_from_file_location("sim", Path(__file__).with_name("sim-trace-circle.py"))
+        sim = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sim)
+
+        class DemoBus(sim.FakeBus):
+            decode = staticmethod(GuideBus.decode)
+
+            def read_param(self, *_):
+                return 0
+
+            def mit_all(self, *args):
+                self.p.step(DT)
+                return super().mit_all(*args)
+
+        bus = DemoBus(sim.Plant([0.] * 6))
+    try:
+        run_hardware(bus, None, None, None, trace, link=link)
+        time.sleep(0.25)
+        status = bus.mit_all([0.0] * 6, 0.0, [0.0] * 6)
+        if any(s["mode"] != 0 or abs(s["pos"]) > REST_LIMIT for s in status.values()):
+            raise FeedbackFault("disabled folded state not confirmed")
+        if any(bus.read_param(m, 0x701A, "f32") != 0 for m in range(1, 8)):
+            raise FeedbackFault("unexpected current after release")
+        return "Folded. J1–J6 disabled, J1–J7 filtered currents zero."
+    finally:
+        bus.close()
+
+
+def rejoin_point(origin, ready, index, trace):
+    s = trace.ease(index / REJOIN_TICKS)
+    return [a + (b - a) * s for a, b in zip(origin, ready)], s
+
+
+def check_rejoin(origin, ready, trace, hold, state):
+    """Check every rejoin sample while continuing the measured holding loop."""
+    for k in range(1, REJOIN_TICKS + 1):
+        q, _ = rejoin_point(origin, ready, k, trace)
+        reason = guidance_bounds(q, [0.0] * 6, ready)
+        if reason:
+            return reason
+        if k % 5 == 0:  # Spread FK work across ticks to preserve the 10 ms exchange.
+            hold()
+            measured, velocity, _ = state()
+            if (guidance_bounds(measured, velocity, ready)
+                    or max(abs(a-b) for a, b in zip(measured, origin)) >= math.radians(0.25)):
+                return "motion during return check"
+    return None
+
+
+def ssh_guide(link, tick, state, ready, quiet, trace):
+    """One remote guide interval. Loss of permission always ends guiding."""
+    capture = ready
+    spring = 1.0
+    transfer = 0.0
+    phase = "settling" if quiet else "holding"
+    if not quiet:
+        link.message = "Ready position did not settle. Guiding unavailable."
+    stationary = Stationary()
+    auto = False
+    used = False
+    peak = 0.0
+    zero_ticks = 0
+    settled = False
+    while True:
+        if phase == "settling" and settled:
+            phase = "ready"
+        command = tick(capture, spring, 1, 1, transfer, phase)
+        q, v, sampled = state()
+        settled = stationary.update(q, v, sampled_at=sampled)
+        if link.lost and link.return_on_loss:
+            auto = True
+        if command == "guide on":
+            if phase != "ready" or link.lost or not settled or guidance_bounds(q, v, ready):
+                link.message = "Guide unavailable. Wait for a stationary ready pose."
+                continue
+            used = True
+            reference = list(q)
+            start = time.monotonic()
+            # Hands-off commissioning limits unrestrained exposure to one second
+            # after the one-second fade. Normal guiding uses its own 15 s cap.
+            duration = 2.0 if link.return_on_loss else GUIDE_SECONDS
+            reason = "guide time limit"
+            while time.monotonic() - start < duration:
+                q, v, _ = state()
+                drift = max(abs(a - b) for a, b in zip(q, reference))
+                peak = max(peak, math.degrees(drift))
+                boundary = guidance_bounds(q, v, ready)
+                if link.lost or boundary or (link.return_on_loss and drift > math.radians(1)):
+                    reason = boundary or ("link lost" if link.lost else "hands-off drift limit")
+                    break
+                # Smooth transfer from the fixed reference used for the lift.
+                # At zero stiffness track measured position for step-error checks.
+                transfer = trace.ease((time.monotonic() - start) / 1.0)
+                spring = 1.0 - transfer
+                target = q if spring == 0 else ready
+                zero_ticks += int(spring == 0)
+                command = tick(target, spring, 1, 1, transfer,
+                               "guiding" if spring == 0 else "softening")
+                if command == "guide off":
+                    reason = "guide off"
+                    break
+                if command:
+                    link.message = "Use guide off before return."
+            capture = state()[0]
+            link.history.append(f"{reason}, zero stiffness ticks {zero_ticks}")
+            link.message = f"{reason}. Capturing measured pose."
+            # Preserve the previous torque on an early OFF. Blend any remaining
+            # spring target into the captured pose as stiffness comes back.
+            for i in range(1, RAMP_TICKS + 1):
+                s = trace.ease(i / RAMP_TICKS)
+                target = [a + (b - a) * s for a, b in zip(ready, capture)] if spring else capture
+                tick(target, spring + s * (1 - spring), 1, 1, transfer, "capturing")
+            spring = 1.0
+            stationary = Stationary()
+            settled = False
+            phase = "holding"
+            continue
+        if command == "guide off" and phase == "ready":
+            phase = "holding"
+        if command == "return" or auto:
+            if settled:
+                reason = guidance_bounds(q, v, ready)
+                if not reason:
+                    hold = partial(tick, capture, 1, 1, 1, transfer, "checking return")
+                    reason = check_rejoin(q, ready, trace, hold, state)
+                if not reason:
+                    link.history.append("automatic return" if auto else "operator return")
+                    link.history.append(f"guide used {used}, peak guide drift {peak:.4f} deg")
+                    return q, transfer
+                stationary = Stationary()
+                settled = False
+                phase = "holding"
+                link.message = f"Return blocked by {reason}. Holding."
+            elif command == "return":
+                link.message = "Return requires a stationary hold. Check clearance and retry."
+
+
+def run_hardware(bus, button, key, terminal, trace, *, link=None):
     ids = bus.active_ids
-    preflight(bus)
-    print("Drive communication timeouts (50 µs/count, zero retains command):",
-          [bus.read_param(m, 0x7028, "u32") for m in ids])
-    if held(button, key) or input("With arm clear for lift, type LIFT: ") != "LIFT":
-        raise Abort("lift cancelled")
+    if link is None:
+        preflight(bus)
+        print("Drive communication timeouts (50 µs/count, zero retains command):",
+              [bus.read_param(m, 0x7028, "u32") for m in ids])
+        if held(button, key) or input("With arm clear for lift, type LIFT: ") != "LIFT":
+            raise Abort("lift cancelled")
     rest = preflight(bus)
     path = short_lift(trace, rest)
     ready = next(q for phase, q, _ in path if phase == "hold")
@@ -177,8 +338,11 @@ def run_hardware(bus, button, key, terminal, trace):
         if (status["mode"] != 0 or not status["temp"] <= 70
                 or not abs(status["pos"] - rest[m - 1]) <= math.radians(1)):
             raise FeedbackFault(f"J{m} disabled rest not confirmed")
-    if held(button, key):
-        raise Abort("release the guide control before lift")
+    if link is None:
+        if held(button, key):
+            raise Abort("release the guide control before lift")
+    else:
+        link.confirm_before_enable()
     st = {}
     sampled = None
     deadline = time.monotonic()
@@ -202,7 +366,7 @@ def run_hardware(bus, button, key, terminal, trace):
 
     bias = [0.0] * 6
 
-    def tick(target, spring, damping, ff_scale, transfer=0.0):
+    def tick(target, spring, damping, ff_scale, transfer=0.0, phase="lifting"):
         nonlocal st, sampled, deadline
         now = time.monotonic()
         if sampled is not None and now - sampled > 4 * DT:
@@ -217,8 +381,10 @@ def run_hardware(bus, button, key, terminal, trace):
         record_status(bus, st, target, math.radians(3), measured_at=sampled)
         if any(not math.isfinite(v) or abs(v) > 0.8 for v in speeds()):
             raise FeedbackFault("invalid or excessive joint speed")
+        command = link.poll(phase, st) if link else None
         deadline = max(deadline + DT, time.monotonic())
         time.sleep(max(0, deadline - time.monotonic()))
+        return command
 
     tick(rest, 0.0, 0.0, 0.0)
     for n in range(1, RAMP_TICKS + 1):
@@ -234,67 +400,71 @@ def run_hardware(bus, button, key, terminal, trace):
     if quiet:
         # Learn only during the unloaded ready hold, before inviting contact.
         bias = support_bias(ready, stationary.positions, trace.KP)
-        announce(terminal, "Ready. Release then hold the guide control. Release it to capture the pose.")
+    if link is not None:
+        origin, transfer = ssh_guide(link, tick, lambda: (pose(), speeds(), sampled), ready, quiet, trace)
     else:
-        announce(terminal, "Ready pose did not settle. Skipping hand guiding.")
-    wait_start = time.monotonic()
-    released = False
-    while quiet and time.monotonic() - wait_start < GUIDE_SECONDS:
-        pressed = consent()
-        if pressed and released:
-            break
-        released |= not pressed
-        tick(ready, 1, 1, 1)
-    else:
+        if quiet:
+            announce(terminal, "Ready. Release then hold the guide control. Release it to capture the pose.")
+        else:
+            announce(terminal, "Ready pose did not settle. Skipping hand guiding.")
+        wait_start = time.monotonic()
         released = False
-    start = time.monotonic()
-    spring = 1.0
-    transfer = 0.0
-    while released and consent() and time.monotonic() - start < GUIDE_SECONDS:
-        reason = guidance_bounds(pose(), speeds(), ready)
-        if reason:
-            announce(terminal, reason)
-            break
-        spring = max(0.0, spring - DT)
-        # While fading the spring, follow the measured position so no old target pulls back.
-        transfer = 1.0
-        tick(pose(), spring, 1, 1, transfer)
-    capture = pose()
-    termios.tcflush(terminal, termios.TCIFLUSH)
-    announce(terminal, "Holding here. Release the control, clear hands and path, then type RETURN.")
-    stationary = Stationary()
-    while True:
-        spring = min(1, spring + DT)
-        tick(capture, spring, 1, 1, transfer)
-        quiet = stationary.update(pose(), speeds(), not consent(), sampled_at=sampled)
-        line = return_line(terminal)
-        if line is not None:
-            if line == b"RETURN" and quiet and spring == 1:
-                reason = guidance_bounds(pose(), speeds(), ready)
-                if reason is None:
-                    break
-                announce(terminal, f"Return blocked: {reason}. Hold retained; use independent support.")
-                continue
-            announce(terminal, "Release the control and wait until stationary for a second, then type RETURN.")
+        while quiet and time.monotonic() - wait_start < GUIDE_SECONDS:
+            pressed = consent()
+            if pressed and released:
+                break
+            released |= not pressed
+            tick(ready, 1, 1, 1)
+        else:
+            released = False
+        start = time.monotonic()
+        spring = 1.0
+        transfer = 0.0
+        while released and consent() and time.monotonic() - start < GUIDE_SECONDS:
+            reason = guidance_bounds(pose(), speeds(), ready)
+            if reason:
+                announce(terminal, reason)
+                break
+            spring = max(0.0, spring - DT)
+            # While fading the spring, follow the measured position so no old target pulls back.
+            transfer = 1.0
+            tick(pose(), spring, 1, 1, transfer)
+        capture = pose()
+        termios.tcflush(terminal, termios.TCIFLUSH)
+        announce(terminal, "Holding here. Release the control, clear hands and path, then type RETURN.")
+        stationary = Stationary()
+        while True:
+            spring = min(1, spring + DT)
+            tick(capture, spring, 1, 1, transfer)
+            quiet = stationary.update(pose(), speeds(), not consent(), sampled_at=sampled)
+            line = return_line(terminal)
+            if line is not None:
+                if line == b"RETURN" and quiet and spring == 1:
+                    reason = guidance_bounds(pose(), speeds(), ready)
+                    if reason is None:
+                        break
+                    announce(terminal, f"Return blocked: {reason}. Hold retained; use independent support.")
+                    continue
+                announce(terminal, "Release the control and wait until stationary for a second, then type RETURN.")
     # Rejoin the validated lift endpoint before replaying its checked Cartesian descent.
-    origin = pose()
+    if link is None:
+        origin = pose()
     if guidance_bounds(origin, speeds(), ready):
         raise Abort("outside local return envelope; operator intervention required")
     for k in range(1, REJOIN_TICKS + 1):
-        s = trace.ease(k / REJOIN_TICKS)
-        q = [a + (b - a) * s for a, b in zip(origin, ready)]
+        q, s = rejoin_point(origin, ready, k, trace)
         if guidance_bounds(q, [0.0] * 6, ready):
             raise Abort("return path leaves local guide envelope")
-        tick(q, 1, 1, 1, transfer * (1 - s))
+        tick(q, 1, 1, 1, transfer * (1 - s), "returning")
     for phase, q, ff in path:
         if phase == "return":
-            tick(q, 1, 1, ff)
+            tick(q, 1, 1, ff, phase="returning")
     for k in range(RAMP_TICKS, -1, -1):
-        tick(rest, k / RAMP_TICKS, k / RAMP_TICKS, 0)
+        tick(rest, k / RAMP_TICKS, k / RAMP_TICKS, 0, phase="releasing")
     # Keep observing at zero effort while the folded links settle on their supports.
     stationary = Stationary()
     for _ in range(3 * QUIET_TICKS):
-        tick(rest, 0, 0, 0)
+        tick(rest, 0, 0, 0, phase="releasing")
         if stationary.update(pose(), speeds(), max(map(abs, pose())) <= REST_LIMIT, sampled_at=sampled):
             break
     else:
@@ -336,7 +506,23 @@ def main(argv=None):
     parser.add_argument("--deadman", help="local Linux evdev input device path")
     parser.add_argument("--deadman-key", choices=DEADMAN_KEYS, default="gamepad-a",
                         help="hold gamepad A (default) or keyboard Space for guide consent")
+    remote = parser.add_mutually_exclusive_group()
+    remote.add_argument("--ssh-control", metavar="HOST", help="connect to a robot-local worker through SSH")
+    remote.add_argument("--ssh-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--return-on-loss", action="store_true",
+                        help="hands-off trial only, keep workspace clear for automatic return on disconnect")
+    parser.add_argument("--attach", action="store_true", help="reconnect after a dropped SSH session")
     a = parser.parse_args(argv)
+    if a.ssh_control is not None or a.ssh_worker:
+        if a.deadman or a.iface != "can0" or (a.attach and a.return_on_loss):
+            parser.error("SSH uses can0 and its own consent. Reconnect without changing the return policy.")
+        if a.ssh_worker:
+            from b601_guide_link import worker
+            return worker(a.hardware, a.return_on_loss, a.attach, lambda link: remote_session(link, a.hardware))
+        from b601_guide_client import run
+        return run(a.ssh_control, hardware=a.hardware, return_on_loss=a.return_on_loss, attach=a.attach)
+    if a.attach or a.return_on_loss:
+        parser.error("--attach and --return-on-loss require --ssh-control HOST")
     if not a.hardware:
         simulate()
         return 0

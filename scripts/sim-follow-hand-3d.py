@@ -17,6 +17,7 @@ Usage:
   .venv/bin/python scripts/sim-follow-hand-3d.py --mode pov --res=1080p
   .venv/bin/python scripts/sim-follow-hand-3d.py --mode pov --scripted   # headless self-test
 """
+import html as _html
 import importlib.util
 import math
 import os
@@ -231,12 +232,33 @@ def q_to_urdf8(q6, q7_rad, gripper_open_rad):
 
 
 class ViserScene:
-    """Unified Viser 3D scene: always-on MuJoCo sim + on-demand REAL ROBOT Arm/Disarm controls."""
-    def __init__(self, urdf_path, port, bounds, a, ctrl):
+    """Unified Viser 3D scene: floating webcam panel + streamlined tabbed B601-RS controls."""
+    def __init__(self, urdf_path, port, bounds, a, ctrl, tutorial=None):
         self.a = a
         self.ctrl = ctrl
+        self.tutorial = tutorial
         self.server = viser.ViserServer(host="0.0.0.0", port=port, verbose=False)
+        self.server.gui.configure_theme(
+            control_layout="floating",
+            control_width="medium",
+            dark_mode=True,
+            show_logo=False,
+            show_share_button=False,
+        )
+        self.server.gui.set_panel_label("B601-RS")
         self.server.scene.set_up_direction("+z")
+        # Default camera perspective matching the selected mode:
+        # external -> front 3/4 view facing the robot (+Y left is viewer's right, matching mirror mode)
+        # pov      -> rear 3/4 over-the-shoulder view looking along +X
+        try:
+            if a.mode == "external":
+                self.server.initial_camera.position = (0.95, -0.35, 0.52)
+                self.server.initial_camera.look_at = (0.24, 0.0, 0.24)
+            else:
+                self.server.initial_camera.position = (-0.55, -0.30, 0.60)
+                self.server.initial_camera.look_at = (0.30, 0.0, 0.24)
+        except Exception:
+            pass
         self.server.scene.add_grid("/grid", width=1.4, height=1.4, cell_size=0.1, position=(0.15, 0.0, 0.0))
         urdf = yourdfpy.URDF.load(urdf_path)
         # Primary solid arm: shows live MuJoCo sim when real robot is disarmed, and REAL robot when armed
@@ -258,33 +280,93 @@ class ViserScene:
         self.trail = []
         self._last_vis_t = 0.0
         self._last_status_t = 0.0
+        self._last_html_t = 0.0
         self._last_cam_t = 0.0
         self._last_sim_st = None
         self._last_real_st = None
         self._last_err = None
+        self._last_tut_key = None
+        self._mode_caption = (
+            f"{a.mode} · {'mirror' if a.mirror else 'anatomical'} · "
+            f"{'upright palm' if a.mode == 'external' else 'horiz palm'} neutral"
+        )
 
-        with self.server.gui.add_folder("B601-RS Hand Follow (Sim + Real Robot)"):
-            self.gui_mode = self.server.gui.add_text("Mode", initial_value=f"{a.mode}{' (mirror)' if a.mirror else ''}", disabled=True)
-            self.gui_sim = self.server.gui.add_text("Simulation", initial_value="STARTING", disabled=True)
-            self.gui_real = self.server.gui.add_text(f"Real Robot ({a.iface})", initial_value="DISARMED", disabled=True)
-            self.gui_err = self.server.gui.add_text("CAN Status", initial_value="idle (not connected)", disabled=True)
-            self.gui_tip = self.server.gui.add_text("Tip XYZ (m)", initial_value="0.302, 0.000, 0.218", disabled=True)
-            self.gui_wrist = self.server.gui.add_text("Wrist P/Y/R (deg)", initial_value="+0, +0, +0", disabled=True)
-            self.gui_grip = self.server.gui.add_text("Gripper", initial_value="0% (0.0 deg)", disabled=True)
-            self.chk_wrist = self.server.gui.add_checkbox("Wrist Orientation (J4/J5/J6)", initial_value=ctrl.wrist_enabled)
-
-            self.btn_arm = self.server.gui.add_button("ARM REAL ROBOT (Ramp to Hand)", color="green")
-            self.btn_disarm = self.server.gui.add_button("DISARM REAL ROBOT (Return to Rest)", color="orange", disabled=True)
-            self.btn_pause = self.server.gui.add_button("Pause Sim", color="blue")
-            self.btn_reanchor = self.server.gui.add_button("Re-anchor Hand")
-            self.btn_quit = self.server.gui.add_button("Quit", color="red")
+        # ---- 1. Standalone FLOATING, draggable webcam window (top-left, always visible!) ----
+        self.cam_panel = self.server.gui.add_panel()
+        with self.cam_panel.add_tab("Webcam", viser.Icon.CAMERA):
             self.gui_cam = self.server.gui.add_image(
-                np.zeros((240, 320, 3), dtype=np.uint8), label="Webcam (MediaPipe)"
+                np.zeros((202, 360, 3), dtype=np.uint8), label=None
             )
+            self.gui_cam_bar = self.server.gui.add_html(
+                self._render_cam_bar("starting", "disarmed", 0.0)
+            )
+        self.cam_panel.float(x=16, y=16, width=384)
 
-        @self.chk_wrist.on_update
-        def _(_):
-            ctrl.set_wrist(self.chk_wrist.value)
+        # ---- 2. Streamlined right control panel: compact status + 1 primary CTA + 2 clean tabs ----
+        self.gui_status_html = self.server.gui.add_html(
+            self._render_status_card("starting", "disarmed", "")
+        )
+        self.btn_arm = self.server.gui.add_button("ARM", color="green")
+        self.btn_disarm = self.server.gui.add_button(
+            "DISARM (Return to Rest)", color="orange", visible=False
+        )
+
+        tab_group = self.server.gui.add_tab_group()
+
+        def _build_control_tab():
+            with tab_group.add_tab("Control", viser.Icon.ADJUSTMENTS):
+                self.chk_wrist = self.server.gui.add_checkbox(
+                    "Wrist Orientation (J4 / J5 / J6)", initial_value=ctrl.wrist_enabled
+                )
+                self.gui_wrist_html = self.server.gui.add_html(
+                    self._render_wrist_card((0.0, 0.0, 0.0), True, False)
+                )
+                self.bg_wrist = self.server.gui.add_button_group(
+                    "Wrist", ("Set Level Here", "Reset Zero")
+                )
+                self.gui_telem_html = self.server.gui.add_html(
+                    self._render_telem_card((0.302, 0.0, 0.218), 0.0, 0.0)
+                )
+                self.bg_session = self.server.gui.add_button_group(
+                    "Session", ("Pause / Resume", "Re-anchor")
+                )
+                self.btn_quit = self.server.gui.add_button("Quit", color="red")
+
+        def _build_tutorial_tab():
+            with tab_group.add_tab("Tutorial", viser.Icon.BOOK):
+                self.gui_tut_html = self.server.gui.add_html(self._render_tutorial_card(None))
+                self.gui_tut_bar = self.server.gui.add_progress_bar(
+                    0.0, color="green", visible=bool(getattr(a, "tutorial", False))
+                )
+                self.bg_tut = self.server.gui.add_button_group(
+                    "Guide", ("Start / Restart", "Next / Skip", "Close")
+                )
+                with self.server.gui.add_folder("Gesture Cheat Sheet", expand_by_default=False):
+                    if a.mode == "external":
+                        cheat = (
+                            "- **Neutral (`0,0,0`):** Hand upright, palm facing camera, fingers UP\n"
+                            "- **Move X/Y/Z:** Move hand closer/back, left/right, up/down\n"
+                            "- **Gripper (J7):** Open palm wide ↔ closed fist\n"
+                            "- **Pitch (J4):** Nod fingers forward / tilt back\n"
+                            "- **Yaw (J5):** Tilt fingers sideways left / right\n"
+                            "- **Roll (J6):** Twist forearm around vertical wrist"
+                        )
+                    else:
+                        cheat = (
+                            "- **Neutral (`0,0,0`):** Hand horizontal, palm down, fingers forward\n"
+                            "- **Move X/Y/Z:** Reach away/back, left/right, up/down\n"
+                            "- **Gripper (J7):** Open palm wide ↔ closed fist\n"
+                            "- **Pitch / Yaw / Roll:** Flex up/down, sweep left/right, twist forearm"
+                        )
+                    self.server.gui.add_markdown(cheat)
+
+        # Open Tutorial tab first if --tutorial was passed, otherwise Control tab first
+        if getattr(a, "tutorial", False):
+            _build_tutorial_tab()
+            _build_control_tab()
+        else:
+            _build_control_tab()
+            _build_tutorial_tab()
 
         @self.btn_arm.on_click
         def _(_):
@@ -294,18 +376,167 @@ class ViserScene:
         def _(_):
             ctrl.request_disarm()
 
-        @self.btn_pause.on_click
+        @self.chk_wrist.on_update
         def _(_):
-            paused = ctrl.toggle_pause()
-            self.btn_pause.name = "Resume Sim" if paused else "Pause Sim"
+            ctrl.set_wrist(self.chk_wrist.value)
 
-        @self.btn_reanchor.on_click
-        def _(_):
-            ctrl.request_reanchor()
+        @self.bg_wrist.on_click
+        def _(ev):
+            if ev.target.value == "Set Level Here":
+                ctrl.request_zero_wrist()
+            elif ev.target.value == "Reset Zero":
+                ctrl.request_reset_wrist_zero()
+
+        @self.bg_session.on_click
+        def _(ev):
+            if ev.target.value == "Pause / Resume":
+                ctrl.toggle_pause()
+            elif ev.target.value == "Re-anchor":
+                ctrl.request_reanchor()
 
         @self.btn_quit.on_click
         def _(_):
             ctrl.request_quit()
+
+        @self.bg_tut.on_click
+        def _(ev):
+            if self.tutorial is None:
+                return
+            if ev.target.value == "Start / Restart":
+                self.tutorial.start()
+            elif ev.target.value == "Next / Skip":
+                self.tutorial.next_step()
+            elif ev.target.value == "Close":
+                self.tutorial.stop()
+
+    @staticmethod
+    def _dot_color(state, is_hw=False):
+        s = state.lower()
+        if not is_hw:
+            return "#fbbf24" if s == "paused" else "#38bdf8"
+        if s == "disarmed":
+            return "#64748b"
+        if s in ("connecting", "stiffening", "lifting", "ramping", "disarming", "releasing"):
+            return "#fbbf24"
+        return "#4ade80"
+
+    @staticmethod
+    def _dot(color):
+        return f"<span style='display:inline-block;width:7px;height:7px;border-radius:50%;background:{color};margin-right:5px;vertical-align:middle;'></span>"
+
+    def _render_cam_bar(self, sim_st, real_st, openness):
+        sc = self._dot_color(sim_st, False)
+        rc = self._dot_color(real_st, True)
+        pct = int(round(fh.clamp(openness, 0.0, 1.0) * 100))
+        return (
+            "<div style='display:flex;align-items:center;justify-content:space-between;gap:8px;"
+            "font-family:ui-monospace,monospace;font-size:11px;color:#cbd5e1;padding:4px 2px 0 2px;'>"
+            f"<span>{self._dot(sc)}Sim: <b style='color:#f8fafc;'>{_html.escape(sim_st)}</b></span>"
+            f"<span>{self._dot(rc)}{_html.escape(self.a.iface)}: <b style='color:#f8fafc;'>{_html.escape(real_st)}</b></span>"
+            f"<span style='color:#94a3b8;'>Grip <b style='color:#e2e8f0;'>{pct}%</b></span>"
+            "</div>"
+        )
+
+    def _render_status_card(self, sim_st, real_st, real_err):
+        sc = self._dot_color(sim_st, False)
+        rc = self._dot_color(real_st, True)
+        err_html = ""
+        if real_err:
+            err_html = (
+                "<div style='margin-top:6px;padding:5px 8px;border-radius:6px;"
+                "background:#7f1d1d;color:#fecaca;font-size:11px;line-height:1.35;'>"
+                f"<b>CAN:</b> {_html.escape(real_err)}</div>"
+            )
+        return (
+            "<div style='padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.65);"
+            "border:1px solid rgba(148,163,184,0.18);font-family:system-ui,sans-serif;font-size:12px;'>"
+            "<div style='display:flex;justify-content:space-between;gap:10px;color:#cbd5e1;'>"
+            f"<span>{self._dot(sc)}Sim <b style='color:#f8fafc;'>{_html.escape(sim_st)}</b></span>"
+            f"<span>{self._dot(rc)}{_html.escape(self.a.iface)} <b style='color:#f8fafc;'>{_html.escape(real_st)}</b></span>"
+            "</div>"
+            f"<div style='margin-top:4px;font-size:11px;color:#94a3b8;'>{_html.escape(self._mode_caption)}</div>"
+            f"{err_html}</div>"
+        )
+
+    def _render_wrist_card(self, wrist_deg, enabled, zeroed):
+        if not enabled:
+            return (
+                "<div style='padding:7px 10px;border-radius:8px;background:rgba(30,41,59,0.45);"
+                "border:1px solid rgba(148,163,184,0.15);font-size:12px;color:#86efac;'>"
+                "Wrist locked <b>LEVEL (0°, 0°, 0°)</b></div>"
+            )
+        p, y, r = wrist_deg
+        ext = (self.a.mode == "external")
+        mir = bool(self.a.mirror)
+        rows = [
+            ("J4 Pitch", p,
+             "LEVEL" if abs(p) <= 5 else (("nod fingers fwd" if ext else "flex down") if p > 0 else ("tilt fingers back" if ext else "extend up"))),
+            ("J5 Yaw", y,
+             "LEVEL" if abs(y) <= 5 else (("tilt left" if ext else "sweep left") if (y > 0) == (ext and mir) else ("tilt right" if ext else "sweep right"))),
+            ("J6 Roll", r,
+             "LEVEL" if abs(r) <= 5 else (("twist palm right" if ext else "twist CW") if (r > 0) == (ext and mir) else ("twist palm left" if ext else "twist CCW"))),
+        ]
+        tr_html = []
+        for lbl, deg, cue in rows:
+            is_lvl = (cue == "LEVEL")
+            col = "#4ade80" if is_lvl else "#fbbf24"
+            tr_html.append(
+                "<div style='display:flex;align-items:center;justify-content:space-between;gap:6px;padding:2px 0;'>"
+                f"<span style='color:#cbd5e1;font-weight:600;min-width:56px;'>{lbl}</span>"
+                f"<span style='font-family:ui-monospace,monospace;color:#f8fafc;min-width:46px;text-align:right;'>{deg:+5.1f}&deg;</span>"
+                f"<span style='color:{col};font-size:11px;flex:1;text-align:right;'>{cue}</span>"
+                "</div>"
+            )
+        cal_badge = " <span style='color:#818cf8;font-size:10px;'>· custom zero</span>" if zeroed else ""
+        return (
+            "<div style='padding:7px 10px;border-radius:8px;background:rgba(30,41,59,0.55);"
+            "border:1px solid rgba(148,163,184,0.16);font-size:12px;'>"
+            + "".join(tr_html)
+            + (f"<div style='margin-top:3px;text-align:right;'>{cal_badge}</div>" if cal_badge else "")
+            + "</div>"
+        )
+
+    @staticmethod
+    def _render_telem_card(tip, openness, q7_deg):
+        pct = int(round(fh.clamp(openness, 0.0, 1.0) * 100))
+        return (
+            "<div style='padding:7px 10px;border-radius:8px;background:rgba(30,41,59,0.55);"
+            "border:1px solid rgba(148,163,184,0.16);font-size:12px;'>"
+            "<div style='display:flex;justify-content:space-between;margin-bottom:5px;'>"
+            "<span style='color:#94a3b8;'>Tip XYZ</span>"
+            f"<span style='font-family:ui-monospace,monospace;color:#f1f5f9;'>"
+            f"{tip[0]:.3f}, {tip[1]:+.3f}, {tip[2]:.3f} m</span></div>"
+            "<div style='display:flex;justify-content:space-between;margin-bottom:3px;'>"
+            "<span style='color:#94a3b8;'>Gripper (J7)</span>"
+            f"<span style='font-family:ui-monospace,monospace;color:#f1f5f9;'>{pct}% ({q7_deg:.0f}&deg;)</span></div>"
+            "<div style='height:5px;border-radius:999px;background:#1e293b;overflow:hidden;'>"
+            f"<div style='height:100%;width:{pct}%;background:#22c55e;'></div></div>"
+            "</div>"
+        )
+
+    @staticmethod
+    def _render_tutorial_card(tut):
+        if not tut or not tut.get("active"):
+            return (
+                "<div style='padding:10px;border-radius:8px;background:rgba(30,41,59,0.55);"
+                "border:1px solid rgba(148,163,184,0.16);font-size:12px;color:#cbd5e1;line-height:1.45;'>"
+                "New to hand control? Click <b>Start / Restart</b> below for an interactive "
+                "8-step walkthrough safely in simulation (no hardware needed).</div>"
+            )
+        done = bool(tut.get("completed"))
+        eyebrow = "COMPLETE" if done else f"STEP {tut['step_num']} OF {tut['total_steps']}"
+        ecol = "#4ade80" if done else "#2dd4bf"
+        return (
+            "<div style='padding:10px;border-radius:8px;background:rgba(15,41,55,0.85);"
+            "border:1px solid rgba(45,212,191,0.25);font-size:12px;line-height:1.45;'>"
+            f"<div style='color:{ecol};font-size:10px;font-weight:700;letter-spacing:0.06em;margin-bottom:3px;'>{eyebrow}</div>"
+            f"<div style='font-weight:700;font-size:14px;color:#f8fafc;margin-bottom:4px;'>"
+            f"{_html.escape(str(tut.get('title', '')))}</div>"
+            f"<div style='color:#cbd5e1;margin-bottom:6px;'>{_html.escape(str(tut.get('instruction', '')))}</div>"
+            f"<div style='font-family:ui-monospace,monospace;font-size:11px;color:#86efac;'>"
+            f"{_html.escape(str(tut.get('hint', '')))}</div>"
+            "</div>"
+        )
 
     def _update_trail(self, tip):
         self.trail.append([float(tip[0]), float(tip[1]), float(tip[2])])
@@ -326,12 +557,13 @@ class ViserScene:
             return
         self._last_status_t = now
 
-        if changed:
+        if changed or force:
             self._last_sim_st, self._last_real_st, self._last_err = sim_st, real_st, real_err
-            self.gui_sim.value = sim_st.upper()
-            self.gui_real.value = real_st.upper()
-            self.gui_err.value = real_err if real_err else ("connected & active" if real_st != "disarmed" else "idle (not connected)")
-            self.btn_arm.disabled = (real_st != "disarmed")
+            self.gui_status_html.content = self._render_status_card(sim_st, real_st, real_err)
+            is_disarmed = (real_st == "disarmed")
+            self.btn_arm.visible = is_disarmed
+            self.btn_arm.disabled = not is_disarmed
+            self.btn_disarm.visible = not is_disarmed
             self.btn_disarm.disabled = real_st in ("disarmed", "disarming", "releasing")
 
         sq6 = status_box.get("sim_q6")
@@ -354,14 +586,32 @@ class ViserScene:
         if p_goal is not None:
             self.target_sphere.position = tuple(float(x) for x in p_goal)
         tip = status_box.get("tip")
-        if tip is not None:
-            self.gui_tip.value = f"{tip[0]:.3f}, {tip[1]:+.3f}, {tip[2]:.3f}"
-            if sim_st not in ("paused", "starting"):
-                self._update_trail(tip)
-        wdeg = status_box.get("wrist_deg")
-        if wdeg is not None:
-            self.gui_wrist.value = f"{wdeg[0]:+5.1f}, {wdeg[1]:+5.1f}, {wdeg[2]:+5.1f}"
-        self.gui_grip.value = f"{status_box.get('openness', 0.0)*100:3.0f}% ({status_box.get('q7_deg', 0.0):5.1f} deg)"
+        if tip is not None and sim_st not in ("paused", "starting"):
+            self._update_trail(tip)
+
+        # Update compact HTML cards at ~12 Hz (smooth & lightweight for browser DOM)
+        if force or changed or (now - self._last_html_t) >= 1.0 / 12.0:
+            self._last_html_t = now
+            openness = float(status_box.get("openness", 0.0))
+            q7_deg = float(status_box.get("q7_deg", 0.0))
+            self.gui_cam_bar.content = self._render_cam_bar(sim_st, real_st, openness)
+            if tip is not None:
+                self.gui_telem_html.content = self._render_telem_card(tip, openness, q7_deg)
+            wdeg = status_box.get("wrist_deg")
+            if wdeg is not None:
+                self.gui_wrist_html.content = self._render_wrist_card(
+                    wdeg, self.ctrl.wrist_enabled, bool(status_box.get("wrist_zeroed", False))
+                )
+
+        tut = status_box.get("tutorial")
+        if tut is not None:
+            tkey = (tut.get("active"), tut.get("completed"), tut.get("step_num"), tut.get("hint"), round(tut.get("progress", 0.0), 2))
+            if force or tkey != self._last_tut_key:
+                self._last_tut_key = tkey
+                active = bool(tut.get("active"))
+                self.gui_tut_bar.visible = active
+                self.gui_tut_bar.value = float(round(tut.get("progress", 0.0) * 100.0, 1))
+                self.gui_tut_html.content = self._render_tutorial_card(tut)
 
     def update_robot(self, qpos, status_box):
         """Called from MuJoCoBus during startup lift before main loop publishes status."""
@@ -380,7 +630,7 @@ class ViserScene:
         self._last_cam_t = now
         import cv2
         h, w = bgr.shape[:2]
-        tw = 320
+        tw = 360
         th = max(1, int(round(h * (tw / max(w, 1)))))
         small = cv2.resize(bgr, (tw, th))
         self.gui_cam.image = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
@@ -428,6 +678,7 @@ def main():
         return
     if not a.mode:
         sys.exit("error: --mode {pov,external} is required (or pass --list-cameras)")
+    fh.resolve_args(a)
 
     urdf_path = ensure_urdf()
     use_gripper = not a.no_gripper
@@ -455,9 +706,13 @@ def main():
         "q7_deg": 0.0,
     }
     ctrl = fh.ArmControl(start_armed=a.auto_arm and not a.scripted, wrist_enabled=not a.no_wrist)
+    tutorial = fh.TutorialGuide(
+        mode=a.mode, mirror=a.mirror, use_gripper=use_gripper,
+        use_wrist=not a.no_wrist, active=bool(a.tutorial and not a.scripted),
+    )
     scene = None
     if not a.no_viser:
-        scene = ViserScene(urdf_path, a.port, ws.bounds, a, ctrl)
+        scene = ViserScene(urdf_path, a.port, ws.bounds, a, ctrl, tutorial=tutorial)
         print(f"Unified 3D Sim + Real-Robot UI open at http://0.0.0.0:{a.port}/")
 
     sim_bus = MuJoCoBus(
@@ -476,7 +731,7 @@ def main():
         vis = ScriptedVisionSource(duration=14.0)
         try:
             worst = fh.run_unified(sim_bus, make_real, vis, q_rest_sim, a,
-                                   status_box=status_box, ctrl=ctrl, on_status=on_status)
+                                   status_box=status_box, ctrl=ctrl, on_status=on_status, tutorial=tutorial)
         finally:
             if scene:
                 scene.stop()
@@ -490,7 +745,7 @@ def main():
         try:
             vis.start()
             worst = fh.run_unified(sim_bus, make_real, vis, q_rest_sim, a,
-                                   status_box=status_box, ctrl=ctrl, on_status=on_status)
+                                   status_box=status_box, ctrl=ctrl, on_status=on_status, tutorial=tutorial)
         finally:
             vis.stop()
             if scene:

@@ -136,11 +136,16 @@ def _vdot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def _palm_rot_cam(world_landmarks):
-    """Build right-handed 3x3 orthonormal palm basis (columns f, k, n) in MediaPipe camera frame.
+def _palm_rot_cam(world_landmarks, handedness=""):
+    """Build canonical right-handed 3x3 anatomical hand frame (columns f, s, b) in MediaPipe cam frame.
 
     Uses only rigid metacarpal landmarks {0, 5, 9, 13, 17}, so opening/closing fingers does not
-    perturb wrist orientation. Returns tuple of 3 rows (3x3) or None if degenerate.
+    perturb wrist orientation. Handedness-normalized so BOTH right and left hands produce the
+    exact same frame in the neutral posture:
+      f: wrist -> knuckles (along the forearm / toward fingers)
+      s: across palm (+k pinky->index for right hand, -k index->pinky for left hand; points to
+         human's left when palm faces camera upright or palm faces down in POV)
+      b = f x s: always points OUT of the BACK of the hand (away from the palm)
     """
     if not world_landmarks or len(world_landmarks) < 21:
         return None
@@ -158,11 +163,23 @@ def _palm_rot_cam(world_landmarks):
     k = _vnorm((k_raw[0] - proj * f[0], k_raw[1] - proj * f[1], k_raw[2] - proj * f[2]))
     if k is None:
         return None
-    n = _vcross(f, k)
+    s = (-k[0], -k[1], -k[2]) if (handedness or "").lower() == "left" else k
+    b = _vcross(f, s)
     return (
-        (f[0], k[0], n[0]),
-        (f[1], k[1], n[1]),
-        (f[2], k[2], n[2]),
+        (f[0], s[0], b[0]),
+        (f[1], s[1], b[1]),
+        (f[2], s[2], b[2]),
+    )
+
+
+def _flip_palm_handedness(R):
+    """Toggle handedness of an anatomical hand frame (f, s, b) -> (f, -s, -b)."""
+    if R is None:
+        return None
+    return (
+        (R[0][0], -R[0][1], -R[0][2]),
+        (R[1][0], -R[1][1], -R[1][2]),
+        (R[2][0], -R[2][1], -R[2][2]),
     )
 
 
@@ -177,11 +194,18 @@ def _log_so3(R):
 
 
 def _cam_to_robot_mat(mode):
-    """Proper (det=+1) 3x3 rotation mapping MediaPipe camera vectors (+x right, +y down, +z away)
-    into robot base_link frame (+X forward, +Y robot left, +Z up)."""
+    """Proper (det=+1) 3x3 rotation M mapping the neutral hand frame H_neutral -> I (robot wrist).
+
+    Maps MediaPipe camera frame (+x right, +y down, +z away) to the robot wrist frame (+X along
+    forearm/gripper, +Y robot left / jaw axis, +Z up / back of wrist):
+      pov:      neutral hand is horizontal, fingers away (+z_c), palm down / back up (-y_c).
+      external: neutral hand is upright, fingers UP (-y_c), palm facing camera / back away (+z_c).
+                Forearm-aligned: flex/extend -> J4 pitch, sideways tilt -> J5 yaw,
+                forearm twist (pronation/supination) -> J6 roll.
+    """
     if mode == "pov":
         return ((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
-    return ((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.0, -1.0, 0.0))
+    return ((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
 
 
 def _mat3_mul(A, B):
@@ -199,28 +223,40 @@ def _mat3_mul_T(A, B):
     )
 
 
-def map_hand_to_wrist_pyr(obs, anchor, mode, mirror=False, scale=1.0):
-    """Compute relative 3-DOF wrist (pitch_j4, yaw_j5, roll_j6) in rad from palm 3D orientation.
+def map_hand_to_wrist_pyr(obs, anchor, mode, mirror=False, scale=1.0, relative=False, zero_R=None):
+    """Compute 3-DOF wrist (pitch_j4, yaw_j5, roll_j6) in rad from anatomical 3D palm orientation.
 
-    Uses R_rel = R_curr @ R_anchor.T in robot base_link frame and extracts the exact intrinsic
-    Y(-p) -> Z(+y) -> X(-r) Euler angles matching the B601-RS wrist chain (J4 -> J5 -> J6):
+    In absolute mode (default for --anchor-mode center):
+      R = M_mode @ H_cam (or (M_mode @ H_cam) @ zero_R.T if calibrated with Set Level Wrist),
+      so holding the neutral (or calibrated) hand posture always produces (0, 0, 0) level wrist:
+        - external: hand upright, palm facing camera, fingers UP -> level (0, 0, 0).
+                    Nod fingers fwd/back -> J4 pitch (-/+), tilt fingers sideways -> J5 yaw,
+                    twist forearm (pronation/supination) -> J6 roll.
+        - pov:      hand horizontal, palm down, fingers forward -> level (0, 0, 0).
+    In relative mode (--anchor-mode relative):
+      R = (M_mode @ H_cam) @ (M_mode @ H_anchor).T, zeroed at the entry hand orientation.
+
+    Extracts exact intrinsic Y(-p) -> Z(+y) -> X(-r) Euler angles matching B601-RS J4 -> J5 -> J6:
       +pitch_j4 -> J4 nose up  (rotation around -Y)
       +yaw_j5   -> J5 left     (rotation around +Z)
       +roll_j6  -> J6 CCW +X   (rotation around -X)
-    Gimbal-lock free for any neutral hand posture, identical for left/right hands, invariant to
-    finger open/close. Falls back to 2D image-plane roll when 3D palm_rot is unavailable.
+    Mirror reflection across Y=0 preserves pitch and flips yaw & roll.
     """
-    if obs.palm_rot is not None and anchor.palm_rot is not None:
-        C = _cam_to_robot_mat(mode)
-        R_curr = _mat3_mul(C, obs.palm_rot)
-        R_anc = _mat3_mul(C, anchor.palm_rot)
-        R = _mat3_mul_T(R_curr, R_anc)
+    if obs.palm_rot is not None:
+        M = _cam_to_robot_mat(mode)
+        R_curr = _mat3_mul(M, obs.palm_rot)
+        if zero_R is not None:
+            R = _mat3_mul_T(R_curr, zero_R)
+        elif relative and anchor is not None and anchor.palm_rot is not None:
+            R_anc = _mat3_mul(M, anchor.palm_rot)
+            R = _mat3_mul_T(R_curr, R_anc)
+        else:
+            R = R_curr
         yaw = math.asin(clamp(R[1][0], -1.0, 1.0))
         if abs(R[1][0]) < 0.985:
             pitch = math.atan2(R[2][0], R[0][0])
             roll = math.atan2(R[1][2], R[1][1])
         else:
-            # Near yaw = ±90°: keep pitch smooth via log map
             wx, wy, _ = _log_so3(R)
             pitch, roll = -wy, -wx
         d_pitch = pitch * scale
@@ -228,12 +264,41 @@ def map_hand_to_wrist_pyr(obs, anchor, mode, mirror=False, scale=1.0):
         d_roll = (-roll if mirror else roll) * scale
         return (d_pitch, d_yaw, d_roll)
 
-    d_roll_img = wrap_pi(obs.roll - anchor.roll)
+    # 2D fallback when 3D world landmarks are unavailable
+    ref_roll = anchor.roll if (relative and anchor is not None) else 0.0
+    d_img = wrap_pi(obs.roll - ref_roll)
     if mode == "pov":
-        d_roll = -d_roll_img * scale
+        return (0.0, 0.0, -d_img * scale)
+    # In forearm-aligned upright external view, image-plane tilt maps to J5 yaw
+    d_yaw = (-d_img if mirror else d_img) * scale
+    return (0.0, d_yaw, 0.0)
+
+
+def wrist_level_hints(wrist_deg, mode="external", mirror=True, tol=5.0):
+    """Return plain-English per-axis leveling guidance strings for (J4 pitch, J5 yaw, J6 roll)."""
+    p, y, r = wrist_deg
+    ext = (mode == "external")
+    if abs(p) <= tol:
+        hp = f"{p:+5.1f} deg  (LEVEL)"
+    elif p > 0:
+        hp = f"{p:+5.1f} deg  ({'nod fingers forward' if ext else 'flex wrist down'} to level)"
     else:
-        d_roll = (-d_roll_img if mirror else d_roll_img) * scale
-    return (0.0, 0.0, d_roll)
+        hp = f"{p:+5.1f} deg  ({'tilt fingers back' if ext else 'extend wrist up'} to level)"
+
+    if abs(y) <= tol:
+        hy = f"{y:+5.1f} deg  (LEVEL)"
+    elif (y > 0) == (ext and mirror):
+        hy = f"{y:+5.1f} deg  ({'tilt fingers left' if ext else 'sweep wrist left'} to level)"
+    else:
+        hy = f"{y:+5.1f} deg  ({'tilt fingers right' if ext else 'sweep wrist right'} to level)"
+
+    if abs(r) <= tol:
+        hr = f"{r:+5.1f} deg  (LEVEL)"
+    elif (r > 0) == (ext and mirror):
+        hr = f"{r:+5.1f} deg  ({'twist palm right' if ext else 'twist forearm CW'} to level)"
+    else:
+        hr = f"{r:+5.1f} deg  ({'twist palm left' if ext else 'twist forearm CCW'} to level)"
+    return (hp, hy, hr)
 
 
 def _dist2(a, b, ar):
@@ -300,9 +365,9 @@ def extract_hand_obs(landmarks, world_landmarks, aspect_ratio, timestamp, handed
     thumb_open = clamp((r_thumb - 0.85) / (1.45 - 0.85), 0.0, 1.0)
     openness = clamp(0.85 * (sum(finger_scores) / 4.0) + 0.15 * thumb_open, 0.0, 1.0)
 
-    # Palm roll in image plane (2D fallback) + full 3D orthonormal palm rotation matrix
+    # Palm roll in image plane (2D fallback) + full 3D anatomical palm rotation matrix
     roll = math.atan2(landmarks[5].y - landmarks[17].y, (landmarks[5].x - landmarks[17].x) * aspect_ratio)
-    palm_rot = _palm_rot_cam(world_landmarks)
+    palm_rot = _palm_rot_cam(world_landmarks, handedness=handedness)
     return HandObs(timestamp=timestamp, u=u, v=v, scale=scale, openness=openness,
                    roll=roll, palm_rot=palm_rot, handedness=handedness, score=score)
 
@@ -425,6 +490,8 @@ class ArmControl:
         self._arm = bool(start_armed)
         self._disarm = False
         self._reanchor = False
+        self._zero_wrist = False
+        self._reset_wrist_zero = False
         self._quit = False
         self.paused = False
         self.armed = False
@@ -460,6 +527,16 @@ class ArmControl:
         with self._lock:
             self._reanchor = True
 
+    def request_zero_wrist(self):
+        with self._lock:
+            self._zero_wrist = True
+            self._reset_wrist_zero = False
+
+    def request_reset_wrist_zero(self):
+        with self._lock:
+            self._reset_wrist_zero = True
+            self._zero_wrist = False
+
     def request_quit(self):
         with self._lock:
             self._quit = True
@@ -487,9 +564,316 @@ class ArmControl:
             self._reanchor = False
             return v
 
+    def consume_zero_wrist(self):
+        with self._lock:
+            v = self._zero_wrist
+            self._zero_wrist = False
+            return v
+
+    def consume_reset_wrist_zero(self):
+        with self._lock:
+            v = self._reset_wrist_zero
+            self._reset_wrist_zero = False
+            return v
+
     def should_quit(self):
         with self._lock:
             return self._quit
+
+
+class TutorialGuide:
+    """Interactive live walkthrough for new users (runs safely in simulation, mode-aware).
+
+    Guides the user step-by-step through neutral hand posture, 3D arm positioning, gripper
+    open/close, 3-DOF wrist orientation (J4 pitch, J5 yaw, J6 roll), hand-loss clutching, and
+    the physical real-robot arm/disarm safety workflow—auto-advancing as each gesture is detected.
+    """
+    def __init__(self, mode="external", mirror=True, use_gripper=True, use_wrist=True, active=False):
+        self._lock = threading.Lock()
+        self.mode = mode
+        self.mirror = mirror
+        self.use_gripper = use_gripper
+        self.use_wrist = use_wrist
+        self.steps = self._build_steps()
+        self.active = bool(active)
+        self.completed = False
+        self.idx = 0
+        self._reset_step_state()
+
+    def _build_steps(self):
+        ext = (self.mode == "external")
+        steps = [
+            (
+                "neutral",
+                "Show Your Hand (Neutral Pose)",
+                (
+                    "Hold your hand upright in the center of the webcam with your palm facing the camera and fingers pointing UP. "
+                    "This is the neutral pose that makes the robot wrist level."
+                    if ext else
+                    "Hold your hand out horizontally in front of the shoulder camera, palm facing down and fingers pointing forward."
+                ),
+            ),
+            (
+                "move_yz",
+                "Move Left, Right, Up & Down",
+                (
+                    "Slowly move your hand across the frame (left/right and up/down) and watch the 3D robot follow smoothly."
+                    + (" Mirror mode is ON: moving right moves the robot right on screen." if (ext and self.mirror) else "")
+                ),
+            ),
+            (
+                "move_x",
+                "Reach Forward & Pull Back (Depth)",
+                (
+                    "Move your hand closer to the camera to reach the robot forward, then pull back to retract."
+                    if ext else
+                    "Reach your hand further away from the camera to extend forward, then pull closer to retract."
+                ),
+            ),
+        ]
+        if self.use_gripper:
+            steps.append((
+                "gripper",
+                "Open & Close the Gripper (J7)",
+                "Spread all fingers wide into an open palm to open the jaws, then close into a fist to close them.",
+            ))
+        if self.use_wrist:
+            steps.extend([
+                (
+                    "pitch",
+                    "Pitch the Wrist Up & Down (J4)",
+                    (
+                        "From upright neutral, nod your fingers forward toward the camera (pitch nose down) and tilt them back (pitch nose up)."
+                        if ext else
+                        "Flex your wrist down and extend it up to pitch the gripper nose down and up."
+                    ),
+                ),
+                (
+                    "yaw",
+                    "Yaw the Wrist Left & Right (J5)",
+                    (
+                        "Tilt your fingers sideways left and right (like a windshield wiper) to yaw the gripper left and right."
+                        if ext else
+                        "Sweep your wrist side-to-side to yaw the gripper left and right."
+                    ),
+                ),
+                (
+                    "roll",
+                    "Roll / Twist the Gripper (J6)",
+                    (
+                        "Twist your forearm around your vertical wrist (like turning a doorknob) to spin the gripper jaws."
+                        if ext else
+                        "Twist your forearm (palm down to palm sideways/up) to roll the gripper jaws."
+                    ),
+                ),
+            ])
+        steps.append((
+            "clutch_safety",
+            "Clutch Hold & Arming Safety",
+            "Drop your hand out of view for a second: notice the arm smoothly brakes and holds without jumping. "
+            "When ready for hardware: clamp the base, clear 1 m, run ./scripts/can-up.sh, keep a hand on the 48 V switch, "
+            "click ARM (gentle ramp to hand), and DISARM (smooth return to rest).",
+        ))
+        return steps
+
+    def _reset_step_state(self):
+        self._hold_s = 0.0
+        self._advance_at = None
+        self._min_xyz = None
+        self._max_xyz = None
+        self._saw_open = False
+        self._saw_closed = False
+        self._min_pyr = [None, None, None]
+        self._max_pyr = [None, None, None]
+        self._progress = 0.0
+        self._hint = "Waiting for your hand..."
+
+    def start(self):
+        with self._lock:
+            self.active = True
+            self.completed = False
+            self.idx = 0
+            self._reset_step_state()
+
+    def stop(self):
+        with self._lock:
+            self.active = False
+
+    def next_step(self):
+        with self._lock:
+            if not self.active:
+                self.active = True
+                self.completed = False
+                self.idx = 0
+                self._reset_step_state()
+                return
+            if self.completed:
+                self.active = False
+                return
+            if self.idx + 1 < len(self.steps):
+                self.idx += 1
+                self._reset_step_state()
+            else:
+                self.completed = True
+                self._progress = 1.0
+                self._hint = "All steps complete! Click Restart to practice again or Close to hide."
+
+    def update(self, now, dt, sim_state, tip, openness, wrist_deg, wrist_enabled=True):
+        with self._lock:
+            if not self.active or self.completed:
+                return
+            if self._advance_at is not None:
+                self._progress = 1.0
+                if now >= self._advance_at:
+                    if self.idx + 1 < len(self.steps):
+                        self.idx += 1
+                        self._reset_step_state()
+                    else:
+                        self.completed = True
+                        self._progress = 1.0
+                        self._hint = "All steps complete! Click Restart to practice again or Close to hide."
+                return
+
+            step_id = self.steps[self.idx][0]
+            tracking = (sim_state == "tracking")
+            active_hand = sim_state in ("ramping", "tracking")
+            done = False
+
+            if step_id == "neutral":
+                if active_hand and (not wrist_enabled or max(abs(x) for x in wrist_deg) < 28.0):
+                    self._hold_s += dt
+                    self._progress = clamp(self._hold_s / 0.6, 0.0, 1.0)
+                    self._hint = f"Nice! Hold steady in neutral pose... {int(self._progress * 100)}%"
+                    if self._hold_s >= 0.6:
+                        done = True
+                elif active_hand:
+                    self._hold_s = max(0.0, self._hold_s - dt)
+                    self._progress = clamp(self._hold_s / 0.6, 0.0, 1.0)
+                    self._hint = (
+                        f"Hand seen! Straighten wrist toward neutral "
+                        f"(P={wrist_deg[0]:+.0f}, Y={wrist_deg[1]:+.0f}, R={wrist_deg[2]:+.0f} deg)"
+                    )
+                else:
+                    self._hold_s = 0.0
+                    self._progress = 0.0
+                    self._hint = "Show your hand in front of the webcam..."
+
+            elif step_id == "move_yz":
+                if tracking:
+                    if self._min_xyz is None:
+                        self._min_xyz = list(tip)
+                        self._max_xyz = list(tip)
+                    for i in range(3):
+                        self._min_xyz[i] = min(self._min_xyz[i], tip[i])
+                        self._max_xyz[i] = max(self._max_xyz[i], tip[i])
+                    dy = self._max_xyz[1] - self._min_xyz[1]
+                    dz = self._max_xyz[2] - self._min_xyz[2]
+                    py = clamp(dy / 0.08, 0.0, 1.0)
+                    pz = clamp(dz / 0.06, 0.0, 1.0)
+                    self._progress = 0.5 * (py + pz)
+                    self._hint = f"Left/Right: {dy*100:.0f}/8 cm  |  Up/Down: {dz*100:.0f}/6 cm"
+                    if dy >= 0.08 and dz >= 0.06:
+                        done = True
+                else:
+                    self._hint = "Keep your hand in view and move it left/right & up/down."
+
+            elif step_id == "move_x":
+                if tracking:
+                    if self._min_xyz is None:
+                        self._min_xyz = list(tip)
+                        self._max_xyz = list(tip)
+                    self._min_xyz[0] = min(self._min_xyz[0], tip[0])
+                    self._max_xyz[0] = max(self._max_xyz[0], tip[0])
+                    dx = self._max_xyz[0] - self._min_xyz[0]
+                    self._progress = clamp(dx / 0.05, 0.0, 1.0)
+                    self._hint = f"Forward/Back travel: {dx*100:.1f}/5.0 cm"
+                    if dx >= 0.05:
+                        done = True
+                else:
+                    self._hint = "Keep your hand in view and move it closer/further from the camera."
+
+            elif step_id == "gripper":
+                if tracking:
+                    if openness >= 0.80:
+                        self._saw_open = True
+                    if openness <= 0.25:
+                        self._saw_closed = True
+                    p_open = 1.0 if self._saw_open else clamp(openness / 0.80, 0.0, 0.9)
+                    p_close = 1.0 if self._saw_closed else clamp((1.0 - openness) / 0.75, 0.0, 0.9)
+                    self._progress = 0.5 * (p_open + p_close)
+                    self._hint = (
+                        f"Open palm: {'DONE' if self._saw_open else f'{openness*100:.0f}% (spread wide)'}  |  "
+                        f"Closed fist: {'DONE' if self._saw_closed else 'make a fist'}"
+                    )
+                    if self._saw_open and self._saw_closed:
+                        done = True
+                else:
+                    self._hint = "Show your hand and try opening your palm wide, then closing into a fist."
+
+            elif step_id in ("pitch", "yaw", "roll"):
+                idx_a = {"pitch": 0, "yaw": 1, "roll": 2}[step_id]
+                need = {"pitch": 30.0, "yaw": 22.0, "roll": 45.0}[step_id]
+                if not wrist_enabled:
+                    self._hint = "Wrist orientation is currently OFF — turn on Wrist Orientation to practice (or click Skip)."
+                elif tracking:
+                    val = wrist_deg[idx_a]
+                    if self._min_pyr[idx_a] is None:
+                        self._min_pyr[idx_a] = val
+                        self._max_pyr[idx_a] = val
+                    self._min_pyr[idx_a] = min(self._min_pyr[idx_a], val)
+                    self._max_pyr[idx_a] = max(self._max_pyr[idx_a], val)
+                    span = self._max_pyr[idx_a] - self._min_pyr[idx_a]
+                    self._progress = clamp(span / need, 0.0, 1.0)
+                    self._hint = f"Current {step_id}: {val:+.0f} deg  |  Range covered: {span:.0f}/{need:.0f} deg"
+                    if span >= need:
+                        done = True
+                else:
+                    self._hint = f"Keep your hand in view and try {step_id}ing your wrist."
+
+            elif step_id == "clutch_safety":
+                if sim_state in ("holding", "waiting"):
+                    self._hold_s += dt
+                    self._progress = clamp(self._hold_s / 0.6, 0.0, 1.0)
+                    self._hint = f"Arm holding safely with no hand in view... {int(self._progress * 100)}%"
+                    if self._hold_s >= 0.6:
+                        done = True
+                else:
+                    self._hold_s = 0.0
+                    self._progress = 0.0
+                    self._hint = "Drop your hand out of camera view (or click Next/Skip to finish)."
+
+            if done:
+                self._progress = 1.0
+                self._hint = "Great job! Advancing..."
+                self._advance_at = now + 0.65
+
+    def snapshot(self):
+        with self._lock:
+            total = len(self.steps)
+            if self.completed:
+                return {
+                    "active": self.active,
+                    "completed": True,
+                    "step_num": total,
+                    "total_steps": total,
+                    "step_id": "done",
+                    "title": "Tutorial Complete!",
+                    "instruction": "You've practiced every gesture safely in simulation. Continue exploring here, or click ARM when your workspace is clear and ready.",
+                    "hint": self._hint,
+                    "progress": 1.0,
+                }
+            sid, title, inst = self.steps[self.idx]
+            return {
+                "active": self.active,
+                "completed": False,
+                "step_num": self.idx + 1,
+                "total_steps": total,
+                "step_id": sid,
+                "title": title,
+                "instruction": inst,
+                "hint": self._hint,
+                "progress": round(self._progress, 3),
+            }
 
 
 def preview_target(obs, ws, a, scale_ref=None):
@@ -519,12 +903,16 @@ class GestureFollower:
         self.v_cmd = [0.0, 0.0, 0.0]
         self.q_cmd = list(q_ready)
         self.pyr_cmd = [0.0, 0.0, 0.0]   # (pitch_j4_offset, yaw_j5, roll_j6)
+        self.w_cmd = [0.0, 0.0, 0.0]     # 2nd-order angular velocity (rad/s) for smooth J4-J6
         self.q7_cmd = q7_init
         self.v7_cmd = 0.0
 
         self.anchor = None
         self.anchor_tip = list(ws.ready_tip)
         self.anchor_pyr = [0.0, 0.0, 0.0]
+        self.anchor_handedness = ""
+        self.wrist_zero_R = None         # optional calibrated neutral hand pose (3x3 in robot wrist frame)
+        self.wrist_relative = (a.anchor_mode == "relative")
         self.force_relative_next = False
         self.seen_since = None
         self.last_seen_t = None
@@ -539,8 +927,11 @@ class GestureFollower:
 
         self.f_xyz = [OneEuro(a.filter_min_cutoff, a.filter_beta) for _ in range(3)]
         self.f_open = OneEuro(max(1.5, a.filter_min_cutoff), a.filter_beta * 2.0)
-        self.f_pyr = [OneEuro(max(1.0, a.filter_min_cutoff), a.filter_beta * 1.5) for _ in range(3)]
+        # Calmer One-Euro filter for monocular 3D world_landmarks wrist angles (suppresses Z jitter)
+        self.f_pyr = [OneEuro(0.60, 0.015, d_cutoff=1.0) for _ in range(3)]
+        self.pyr_unwrapped = [None, None, None]
         self.p_goal = list(ws.ready_tip)
+        self.tip_goal = list(ws.ready_tip)
         self.pyr_goal = [0.0, 0.0, 0.0]
         self.q7_goal = q7_init
         self.last_openness = clamp(
@@ -550,12 +941,67 @@ class GestureFollower:
 
     def request_reanchor(self):
         self.anchor = None
+        self.anchor_handedness = ""
+        self.pyr_unwrapped = [None, None, None]
         self.seen_since = None
         self.force_relative_next = True
         self.state = "waiting"
 
+    def zero_wrist_from_obs(self, obs):
+        """Calibrate the current comfortable hand posture as exact level (0, 0, 0) wrist."""
+        if obs is None or obs.palm_rot is None:
+            return False
+        obs = self._stabilize_obs_handedness(obs)
+        M = _cam_to_robot_mat(self.a.mode)
+        self.wrist_zero_R = _mat3_mul(M, obs.palm_rot)
+        self.anchor_pyr = [0.0, 0.0, 0.0]
+        self.pyr_unwrapped = [0.0, 0.0, 0.0]
+        for i in range(3):
+            self.f_pyr[i].reset(0.0)
+        self.pyr_goal = [0.0, 0.0, 0.0]
+        return True
+
+    def reset_wrist_zero(self):
+        """Clear custom wrist calibration and return to default upright/horizontal neutral."""
+        self.wrist_zero_R = None
+        self.pyr_unwrapped = [None, None, None]
+
+    def start_engage_ramp(self, now):
+        """Begin a smooth cosine-eased ramp from the current commanded pose to live goals."""
+        self.ramp_t0 = now if self.a.engage_s > 0.0 else None
+        self.ramp_p0 = list(self.p_cmd)
+        self.ramp_pyr0 = list(self.pyr_cmd)
+        self.ramp_q7_0 = self.q7_cmd
+        self.state = "ramping" if self.ramp_t0 is not None else "tracking"
+
+    def _compute_tip_goal(self, p_goal, pyr_goal, wrist_enabled):
+        """Actual expected 3D gripper tip including J4/J5 wrist pitch/yaw (for target visualization)."""
+        q_gl, err = K.ik_level(p_goal, self.q_cmd[:3])
+        if err >= 1e-3:
+            return list(p_goal)
+        if not wrist_enabled:
+            return K.tip(q_gl)
+        q4 = clamp(q_gl[1] - q_gl[2] + pyr_goal[0], -1.48, 1.48)
+        return K.tip([q_gl[0], q_gl[1], q_gl[2], q4, pyr_goal[1], pyr_goal[2]])
+
+    def _stabilize_obs_handedness(self, obs):
+        """Prevent transient MediaPipe Left/Right label flips during deep forearm twists."""
+        if (
+            self.anchor_handedness
+            and obs.handedness
+            and obs.handedness != self.anchor_handedness
+            and obs.palm_rot is not None
+        ):
+            return dataclasses.replace(
+                obs,
+                palm_rot=_flip_palm_handedness(obs.palm_rot),
+                handedness=self.anchor_handedness,
+            )
+        return obs
+
     def _update_goal_from_obs(self, obs, dt_obs):
         a = self.a
+        obs = self._stabilize_obs_handedness(obs)
         (dx, dy, dz), _ = map_hand_to_delta(
             obs, self.anchor, a.mode, a.scale_x, a.scale_y, a.scale_z, mirror=a.mirror
         )
@@ -571,82 +1017,42 @@ class GestureFollower:
         self.q7_goal = a.gripper_closed_rad + self.last_openness * (
             a.gripper_open_rad - a.gripper_closed_rad
         )
-        dpyr = map_hand_to_wrist_pyr(obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale)
-        self.pyr_goal = [
-            clamp(self.anchor_pyr[i] + self.f_pyr[i].update(dpyr[i], dt_obs), *self.WRIST_LIMITS[i])
-            for i in range(3)
-        ]
+        dpyr = map_hand_to_wrist_pyr(
+            obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale,
+            relative=self.wrist_relative, zero_R=self.wrist_zero_R,
+        )
+        # Unwrap continuously relative to previous sample to prevent ±180° wrap-around whips
+        pyr_new = []
+        for i in range(3):
+            raw = dpyr[i]
+            prev = self.pyr_unwrapped[i]
+            if prev is None:
+                unwrapped = raw
+            else:
+                unwrapped = prev + wrap_pi(raw - prev)
+            self.pyr_unwrapped[i] = unwrapped
+            filt = self.f_pyr[i].update(unwrapped, dt_obs)
+            pyr_new.append(clamp(self.anchor_pyr[i] + filt, *self.WRIST_LIMITS[i]))
+        self.pyr_goal = pyr_new
 
-    def step(self, obs, now, wrist_enabled=True):
-        """Advance one DT (10 ms) control tick. Returns (q_des[6], v_des[6], q7_des, v7_des)."""
+    def step_to_goal(self, p_goal, pyr_goal, q7_goal, active, now, wrist_enabled=True, hold_state="holding"):
+        """Advance one DT (10 ms) tick tracking an explicit (p_goal, pyr_goal, q7_goal)."""
         a = self.a
-        fresh_hand = obs is not None and (now - obs.timestamp) <= a.hand_stale_s
+        self.p_goal = list(p_goal)
+        self.pyr_goal = list(pyr_goal)
+        self.q7_goal = q7_goal
+        self.tip_goal = self._compute_tip_goal(self.p_goal, self.pyr_goal, wrist_enabled)
 
-        if fresh_hand:
-            self.last_seen_t = now
-            if self.anchor is None:
-                if self.seen_since is None:
-                    self.seen_since = now
-                    self.state = "acquiring"
-                elif (now - self.seen_since) >= a.anchor_hold:
-                    use_relative = self.force_relative_next or (a.anchor_mode == "relative")
-                    self.force_relative_next = False
-                    if use_relative:
-                        self.anchor = obs
-                        self.anchor_tip = list(self.p_cmd)
-                        self.anchor_pyr = list(self.pyr_cmd)
-                    else:
-                        # Center mode: image center (0.5, 0.5) maps to ready_tip; depth & neutral
-                        # 3D palm orientation anchor to the hand on acquire.
-                        self.anchor = HandObs(
-                            obs.timestamp, u=0.5, v=0.5, scale=obs.scale, openness=0.0,
-                            roll=obs.roll, palm_rot=obs.palm_rot,
-                        )
-                        self.anchor_tip = list(self.ws.ready_tip)
-                        self.anchor_pyr = [0.0, 0.0, 0.0]
-
-                    (dx0, dy0, dz0), _ = map_hand_to_delta(
-                        obs, self.anchor, a.mode, a.scale_x, a.scale_y, a.scale_z, mirror=a.mirror
-                    )
-                    dpyr0 = map_hand_to_wrist_pyr(obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale)
-                    self.f_xyz[0].reset(dx0)
-                    self.f_xyz[1].reset(dy0)
-                    self.f_xyz[2].reset(dz0)
-                    self.f_open.reset(obs.openness)
-                    for i in range(3):
-                        self.f_pyr[i].reset(dpyr0[i])
-                    self.last_obs_ts = obs.timestamp
-                    self._update_goal_from_obs(obs, 0.033)
-
-                    self.ramp_t0 = now
-                    self.ramp_p0 = list(self.p_cmd)
-                    self.ramp_pyr0 = list(self.pyr_cmd)
-                    self.ramp_q7_0 = self.q7_cmd
-                    self.state = "ramping" if a.engage_s > 0.0 else "tracking"
+        if active:
+            if self.ramp_t0 is not None and a.engage_s > 0.0 and (now - self.ramp_t0) < a.engage_s:
+                self.state = "ramping"
             else:
-                if self.last_obs_ts != obs.timestamp:
-                    dt_obs = (obs.timestamp - self.last_obs_ts) if self.last_obs_ts is not None else 0.033
-                    self.last_obs_ts = obs.timestamp
-                    self._update_goal_from_obs(obs, dt_obs)
-                if self.ramp_t0 is not None and a.engage_s > 0.0 and (now - self.ramp_t0) < a.engage_s:
-                    self.state = "ramping"
-                else:
-                    self.ramp_t0 = None
-                    self.state = "tracking"
+                self.ramp_t0 = None
+                self.state = "tracking"
         else:
-            self.seen_since = None
-            if self.anchor is not None:
-                if a.clutch_timeout > 0 and self.last_seen_t is not None and (now - self.last_seen_t) >= a.clutch_timeout:
-                    self.anchor = None
-                    self.ramp_t0 = None
-                    self.state = "waiting"
-                else:
-                    self.state = "holding"
-            else:
-                self.state = "waiting"
+            self.state = hold_state
 
         # Compute blended target during gentle engage ramp (cosine S-curve, 0 -> 1 over engage_s)
-        active = self.state in ("ramping", "tracking")
         target_pyr = self.pyr_goal if wrist_enabled else [0.0, 0.0, 0.0]
         if self.state == "ramping" and self.ramp_t0 is not None and a.engage_s > 0.0:
             s = ease((now - self.ramp_t0) / a.engage_s)
@@ -660,7 +1066,7 @@ class GestureFollower:
             q7_eff = self.q7_goal
             speed_scale = 1.0
 
-        # Smooth acceleration- and speed-limited Cartesian tracking (zero overshoot)
+        # Smooth 2nd-order acceleration- and speed-limited Cartesian tracking (zero overshoot)
         max_v = a.max_tip_speed * speed_scale
         max_a = a.max_tip_accel * speed_scale
         if active:
@@ -686,36 +1092,45 @@ class GestureFollower:
         p_next = self.ws.clamp_tip([self.p_cmd[i] + self.v_cmd[i] * DT for i in range(3)])
         q_lvl, ik_err = K.ik_level(p_next, self.q_cmd[:3])
 
-        # Smooth wrist (J4 pitch offset, J5 yaw, J6 roll) — returns gently to 0 when wrist disabled
-        max_dw = a.max_wrist_speed * speed_scale * DT
-        if active or not wrist_enabled:
-            pyr_next = [
-                self.pyr_cmd[i] + clamp(pyr_eff[i] - self.pyr_cmd[i], -max_dw, max_dw)
-                for i in range(3)
-            ]
-        else:
-            pyr_next = list(self.pyr_cmd)
+        # Smooth 2nd-order wrist tracking (continuous velocity w_cmd eliminates 30 Hz camera stutter!)
+        max_w = a.max_wrist_speed * speed_scale
+        max_wa = getattr(a, "max_wrist_accel", 5.0) * speed_scale
+        pyr_next = [0.0, 0.0, 0.0]
+        for i in range(3):
+            if active or not wrist_enabled:
+                e = pyr_eff[i] - self.pyr_cmd[i]
+                # Small static deadband (~0.7 deg) suppresses monocular Z micro-chatter at rest
+                if wrist_enabled and abs(e) < 0.012 and abs(self.w_cmd[i]) < 0.04:
+                    w_des = 0.0
+                else:
+                    w_mag = min(max_w, math.sqrt(2.0 * max_wa * abs(e)), abs(e) * 6.0)
+                    w_des = math.copysign(w_mag, e)
+            else:
+                w_des = 0.0
+            dw = clamp(w_des - self.w_cmd[i], -max_wa * DT, max_wa * DT)
+            self.w_cmd[i] += dw
+            pyr_next[i] = clamp(self.pyr_cmd[i] + self.w_cmd[i] * DT, *self.WRIST_LIMITS[i])
 
         q4_target = clamp(q_lvl[1] - q_lvl[2] + pyr_next[0], -1.48, 1.48)
         q_cand = [q_lvl[0], q_lvl[1], q_lvl[2], q4_target, pyr_next[1], pyr_next[2]]
 
-        # Joint-speed cap (J1-J3: max_joint_speed, J4-J6: max_wrist_speed) + full safety check
+        # Joint-speed cap (J1-J3: max_joint_speed; J4 couples to J2-J3 + wrist pitch; J5-J6: max_wrist_speed)
         max_dq_arm = a.max_joint_speed * speed_scale * DT
+        max_dw_tick = max_w * DT
+        dq_caps = (max_dq_arm, max_dq_arm, max_dq_arm, max_dw_tick + 2.0 * max_dq_arm, max_dw_tick, max_dw_tick)
         q_next = [
-            self.q_cmd[i] + clamp(q_cand[i] - self.q_cmd[i], -(max_dq_arm if i < 3 else max_dw),
-                                  (max_dq_arm if i < 3 else max_dw))
+            self.q_cmd[i] + clamp(q_cand[i] - self.q_cmd[i], -dq_caps[i], dq_caps[i])
             for i in range(6)
         ]
-        # If wrist pitch near floor violates tip_z or joint limits, gracefully fall back to current wrist
+        # If wrist pitch near floor violates tip_z or joint limits, gracefully hold current wrist
         if ik_err < 1e-3 and not self.ws.is_safe_q(q_next):
             q4_safe = clamp(q_lvl[1] - q_lvl[2] + self.pyr_cmd[0], -1.48, 1.48)
             q_fb = [q_lvl[0], q_lvl[1], q_lvl[2], q4_safe, self.pyr_cmd[1], self.pyr_cmd[2]]
             q_next = [
-                self.q_cmd[i] + clamp(q_fb[i] - self.q_cmd[i], -(max_dq_arm if i < 3 else max_dw),
-                                      (max_dq_arm if i < 3 else max_dw))
+                self.q_cmd[i] + clamp(q_fb[i] - self.q_cmd[i], -dq_caps[i], dq_caps[i])
                 for i in range(6)
             ]
-            pyr_next = list(self.pyr_cmd)
+            self.w_cmd = [0.0, 0.0, 0.0]
 
         if ik_err < 1e-3 and self.ws.is_safe_q(q_next):
             v_q = [(q_next[i] - self.q_cmd[i]) / DT for i in range(6)]
@@ -726,6 +1141,7 @@ class GestureFollower:
         else:
             v_q = [0.0] * 6
             self.v_cmd = [0.0, 0.0, 0.0]
+            self.w_cmd = [0.0, 0.0, 0.0]
 
         # Smooth gripper (J7) tracking
         g_spd = a.gripper_speed * speed_scale
@@ -744,6 +1160,80 @@ class GestureFollower:
         self.q7_cmd = q7_next
 
         return list(self.q_cmd), v_q, self.q7_cmd, v7
+
+    def step(self, obs, now, wrist_enabled=True):
+        """Advance one DT (10 ms) control tick from HandObs. Returns (q_des[6], v_des[6], q7_des, v7_des)."""
+        a = self.a
+        fresh_hand = obs is not None and (now - obs.timestamp) <= a.hand_stale_s
+        hold_state = "waiting"
+
+        if fresh_hand:
+            self.last_seen_t = now
+            if self.anchor is None:
+                if self.seen_since is None:
+                    self.seen_since = now
+                    hold_state = "acquiring"
+                elif (now - self.seen_since) >= a.anchor_hold:
+                    use_relative = self.force_relative_next or (a.anchor_mode == "relative")
+                    self.force_relative_next = False
+                    self.anchor_handedness = obs.handedness or ""
+                    if use_relative:
+                        self.anchor = obs
+                        self.anchor_tip = list(self.p_cmd)
+                        self.anchor_pyr = list(self.pyr_cmd) if self.wrist_relative else [0.0, 0.0, 0.0]
+                    else:
+                        # Center mode: image center (0.5, 0.5) maps to ready_tip; depth anchors to
+                        # hand on acquire; wrist orientation is absolute against neutral hand pose.
+                        self.anchor = HandObs(
+                            obs.timestamp, u=0.5, v=0.5, scale=obs.scale, openness=0.0,
+                            roll=0.0, palm_rot=obs.palm_rot, handedness=self.anchor_handedness,
+                        )
+                        self.anchor_tip = list(self.ws.ready_tip)
+                        self.anchor_pyr = [0.0, 0.0, 0.0]
+
+                    (dx0, dy0, dz0), _ = map_hand_to_delta(
+                        obs, self.anchor, a.mode, a.scale_x, a.scale_y, a.scale_z, mirror=a.mirror
+                    )
+                    dpyr0 = map_hand_to_wrist_pyr(
+                        obs, self.anchor, a.mode, mirror=a.mirror, scale=a.wrist_scale,
+                        relative=self.wrist_relative, zero_R=self.wrist_zero_R,
+                    )
+                    self.f_xyz[0].reset(dx0)
+                    self.f_xyz[1].reset(dy0)
+                    self.f_xyz[2].reset(dz0)
+                    self.f_open.reset(obs.openness)
+                    for i in range(3):
+                        self.pyr_unwrapped[i] = dpyr0[i]
+                        self.f_pyr[i].reset(dpyr0[i])
+                    self.last_obs_ts = obs.timestamp
+                    self._update_goal_from_obs(obs, 0.033)
+                    self.start_engage_ramp(now)
+                else:
+                    hold_state = "acquiring"
+            else:
+                if self.last_obs_ts != obs.timestamp:
+                    dt_obs = (obs.timestamp - self.last_obs_ts) if self.last_obs_ts is not None else 0.033
+                    self.last_obs_ts = obs.timestamp
+                    self._update_goal_from_obs(obs, dt_obs)
+        else:
+            self.seen_since = None
+            if self.anchor is not None:
+                if a.clutch_timeout > 0 and self.last_seen_t is not None and (now - self.last_seen_t) >= a.clutch_timeout:
+                    self.anchor = None
+                    self.anchor_handedness = ""
+                    self.pyr_unwrapped = [None, None, None]
+                    self.ramp_t0 = None
+                    hold_state = "waiting"
+                else:
+                    hold_state = "holding"
+            else:
+                hold_state = "waiting"
+
+        active = fresh_hand and (self.anchor is not None)
+        return self.step_to_goal(
+            self.p_goal, self.pyr_goal, self.q7_goal, active, now,
+            wrist_enabled=wrist_enabled, hold_state=hold_state,
+        )
 
 
 # ---------------------------------------------------------------- vision & preview
@@ -934,31 +1424,52 @@ class WebPreviewServer:
 <style>
   body{margin:0;background:#121418;color:#e6e8ec;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center}
   .bar{width:100%;box-sizing:border-box;padding:10px 16px;background:#1b1f26;border-bottom:1px solid #2b313c;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center}
-  .pill{padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;letter-spacing:.04em}
-  .pill.sim{background:#0e4f66;color:#7dd3fc}
-  .pill.disarmed{background:#3a3f4b;color:#cbd5e1}
-  .pill.armed{background:#14532d;color:#86efac}
-  .pill.transition{background:#78350f;color:#fde68a}
-  button{border:0;border-radius:6px;padding:8px 16px;font-weight:700;font-size:14px;cursor:pointer;color:#fff}
+  .stat{display:inline-flex;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:13px;color:#cbd5e1;padding:0 6px}
+  .dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:#64748b}
+  .dot.sim{background:#38bdf8} .dot.armed{background:#4ade80} .dot.transition{background:#fbbf24}
+  button{border:0;border-radius:6px;padding:7px 14px;font-weight:700;font-size:13px;cursor:pointer;color:#fff}
   button:disabled{opacity:.38;cursor:not-allowed}
   #btn-arm{background:#16a34a} #btn-disarm{background:#d97706}
-  #btn-pause{background:#0284c7} #btn-wrist{background:#7c3aed} #btn-reanchor{background:#2563eb} #btn-quit{background:#dc2626}
+  #btn-pause{background:#0284c7} #btn-wrist{background:#7c3aed} #btn-reanchor{background:#2563eb} #btn-tut{background:#0d9488} #btn-quit{background:#dc2626}
   .meta{font-family:monospace;font-size:13px;color:#94a3b8}
   .err{width:100%;box-sizing:border-box;padding:6px 16px;background:#7f1d1d;color:#fecaca;font-size:13px;text-align:center;display:none}
-  img{max-width:100vw;max-height:calc(100vh - 88px);margin-top:8px;border-radius:4px}
+  .tut{width:100%;box-sizing:border-box;padding:10px 18px;background:#0f2937;border-bottom:1px solid #1e3a5f;display:none;flex-direction:column;gap:6px}
+  .tut-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .tut-step{color:#2dd4bf;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+  .tut-title{font-weight:700;font-size:15px;color:#f8fafc}
+  .tut-inst{font-size:13px;color:#cbd5e1;line-height:1.4}
+  .tut-bar{width:100%;max-width:420px;height:6px;background:#1e293b;border-radius:4px;overflow:hidden}
+  .tut-fill{height:100%;width:0%;background:#22c55e;transition:width .15s linear}
+  .tut-hint{font-family:monospace;font-size:12px;color:#86efac}
+  .tut-btn{padding:4px 10px;font-size:12px;background:#334155}
+  img{max-width:100vw;max-height:calc(100vh - 110px);margin-top:8px;border-radius:4px}
 </style></head><body>
 <div class="bar">
-  <span id="sim-pill" class="pill sim">SIM: STARTING</span>
-  <span id="real-pill" class="pill disarmed">REAL ROBOT: DISARMED</span>
-  <button id="btn-arm" onclick="cmd('arm')">ARM REAL ROBOT</button>
-  <button id="btn-disarm" onclick="cmd('disarm')" disabled>DISARM REAL ROBOT (Return to Rest)</button>
+  <span class="stat"><span id="sim-dot" class="dot sim"></span>Sim: <b id="sim-txt">starting</b></span>
+  <span class="stat"><span id="hw-dot" class="dot"></span>can0: <b id="hw-txt">disarmed</b></span>
+  <button id="btn-arm" onclick="cmd('arm')">ARM</button>
+  <button id="btn-disarm" onclick="cmd('disarm')" style="display:none">DISARM (Return to Rest)</button>
   <button id="btn-pause" onclick="cmd('pause')">Pause Sim</button>
   <button id="btn-wrist" onclick="cmd('wrist')">Wrist: ON</button>
-  <button id="btn-reanchor" onclick="cmd('reanchor')">Re-anchor Hand</button>
+  <button id="btn-zero-wrist" style="background:#4f46e5" onclick="cmd('wrist/zero')">Set Level Wrist</button>
+  <button id="btn-reanchor" onclick="cmd('reanchor')">Re-anchor</button>
+  <button id="btn-tut" onclick="cmd('tutorial/start')">Tutorial</button>
   <button id="btn-quit" onclick="cmd('quit')">Quit</button>
   <span id="meta" class="meta"></span>
 </div>
 <div id="err" class="err"></div>
+<div id="tut" class="tut">
+  <div class="tut-top">
+    <span id="tut-step" class="tut-step">STEP 1 OF 8</span>
+    <span id="tut-title" class="tut-title"></span>
+    <button class="tut-btn" onclick="cmd('tutorial/next')">Next / Skip</button>
+    <button class="tut-btn" onclick="cmd('tutorial/start')">Restart</button>
+    <button class="tut-btn" onclick="cmd('tutorial/stop')">Close</button>
+  </div>
+  <div id="tut-inst" class="tut-inst"></div>
+  <div class="tut-bar"><div id="tut-fill" class="tut-fill"></div></div>
+  <div class="tut-hint" id="tut-hint"></div>
+</div>
 <img src="/stream.mjpg"/>
 <script>
 async function cmd(action){ await fetch('/api/' + action, {method:'POST'}); poll(); }
@@ -967,20 +1478,32 @@ async function poll(){
     const r = await fetch('/api/status'); const s = await r.json();
     const simSt = (s.sim_state || s.state || 'waiting').toLowerCase();
     const realSt = (s.real_state || 'disarmed').toLowerCase();
-    const sp = document.getElementById('sim-pill');
-    sp.textContent = `SIM: ${simSt.toUpperCase()}`;
-    sp.className = 'pill ' + (simSt === 'paused' ? 'transition' : 'sim');
-    const rp = document.getElementById('real-pill');
+    document.getElementById('sim-txt').textContent = simSt;
+    document.getElementById('sim-dot').className = 'dot ' + (simSt === 'paused' ? 'transition' : 'sim');
     const trans = ['connecting','stiffening','lifting','ramping','disarming','releasing'].includes(realSt);
-    rp.textContent = `REAL ROBOT: ${realSt.toUpperCase()}`;
-    rp.className = 'pill ' + (realSt === 'disarmed' ? 'disarmed' : (trans ? 'transition' : 'armed'));
-    document.getElementById('btn-arm').disabled = (realSt !== 'disarmed');
-    document.getElementById('btn-disarm').disabled = (realSt === 'disarmed' || realSt === 'disarming' || realSt === 'releasing');
+    document.getElementById('hw-txt').textContent = realSt;
+    document.getElementById('hw-dot').className = 'dot ' + (realSt === 'disarmed' ? '' : (trans ? 'transition' : 'armed'));
+    const isDisarmed = (realSt === 'disarmed');
+    document.getElementById('btn-arm').style.display = isDisarmed ? 'inline-block' : 'none';
+    document.getElementById('btn-disarm').style.display = isDisarmed ? 'none' : 'inline-block';
+    document.getElementById('btn-disarm').disabled = (realSt === 'disarming' || realSt === 'releasing');
     document.getElementById('btn-pause').textContent = s.paused ? 'Resume Sim' : 'Pause Sim';
     document.getElementById('btn-wrist').textContent = s.wrist_enabled ? 'Wrist: ON' : 'Wrist: OFF';
     const errEl = document.getElementById('err');
     if (s.real_error) { errEl.textContent = s.real_error; errEl.style.display = 'block'; }
     else { errEl.style.display = 'none'; }
+    const tutEl = document.getElementById('tut');
+    const t = s.tutorial;
+    if (t && t.active) {
+      tutEl.style.display = 'flex';
+      document.getElementById('tut-step').textContent = t.completed ? 'COMPLETE' : `STEP ${t.step_num} OF ${t.total_steps}`;
+      document.getElementById('tut-title').textContent = t.title || '';
+      document.getElementById('tut-inst').textContent = t.instruction || '';
+      document.getElementById('tut-fill').style.width = `${Math.round((t.progress || 0) * 100)}%`;
+      document.getElementById('tut-hint').textContent = t.hint || '';
+    } else {
+      tutEl.style.display = 'none';
+    }
     const p = s.tip || [0,0,0];
     const w = s.wrist_deg || [0,0,0];
     document.getElementById('meta').textContent =
@@ -990,10 +1513,11 @@ async function poll(){
 setInterval(poll, 250); poll();
 </script></body></html>"""
 
-    def __init__(self, port, ctrl=None, status_cb=None):
+    def __init__(self, port, ctrl=None, status_cb=None, tutorial=None):
         self.port = port
         self.ctrl = ctrl
         self.status_cb = status_cb
+        self.tutorial = tutorial
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._jpeg = None
@@ -1036,8 +1560,18 @@ setInterval(poll, 250); poll();
                     parent.ctrl.toggle_pause()
                 elif self.path == "/api/wrist":
                     parent.ctrl.toggle_wrist()
+                elif self.path == "/api/wrist/zero":
+                    parent.ctrl.request_zero_wrist()
+                elif self.path == "/api/wrist/reset":
+                    parent.ctrl.request_reset_wrist_zero()
                 elif self.path == "/api/reanchor":
                     parent.ctrl.request_reanchor()
+                elif self.path == "/api/tutorial/start" and parent.tutorial is not None:
+                    parent.tutorial.start()
+                elif self.path == "/api/tutorial/next" and parent.tutorial is not None:
+                    parent.tutorial.next_step()
+                elif self.path == "/api/tutorial/stop" and parent.tutorial is not None:
+                    parent.tutorial.stop()
                 elif self.path == "/api/quit":
                     parent.ctrl.request_quit()
                 else:
@@ -1067,6 +1601,7 @@ setInterval(poll, 250); poll();
                         "tip": info.get("tip", [0.0, 0.0, 0.0]),
                         "openness": info.get("openness", 0.0),
                         "q7_deg": info.get("q7_deg", 0.0),
+                        "tutorial": info.get("tutorial"),
                     })
                     return
                 if self.path != "/stream.mjpg":
@@ -1187,24 +1722,30 @@ class VisionThread:
             cx, cy = int(obs.u * w), int(obs.v * h)
             cv2.circle(frame, (cx, cy), 8, (0, 200, 255), 2)
 
+        # In mirror mode, flip the preview horizontally AFTER drawing landmarks (so text stays readable)
+        if self.a.mirror:
+            frame = cv2.flip(frame, 1)
+
         info = self.status_cb()
         tag = " [SIM]" if getattr(self.a, "sim", False) else (" [DRY RUN]" if self.a.dry_run else "")
-        cv2.rectangle(frame, (8, 8), (w - 8, 92), (20, 20, 20), -1)
+        cv2.rectangle(frame, (8, 8), (w - 8, 96), (20, 20, 20), -1)
         cv2.putText(
             frame,
             f"mode={self.a.mode}{' (mirror)' if self.a.mirror else ''}  state={info['state']}{tag}",
             (16, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1, cv2.LINE_AA,
         )
         p = info["tip"]
+        wd = info.get("wrist_deg", (0.0, 0.0, 0.0))
         cv2.putText(
             frame,
-            f"tip=({p[0]:.3f}, {p[1]:+.3f}, {p[2]:.3f}) m   gripper={info['openness']*100:3.0f}% ({info['q7_deg']:5.1f} deg)",
-            (16, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 230, 255), 1, cv2.LINE_AA,
+            f"tip=({p[0]:.2f},{p[1]:+.2f},{p[2]:.2f})m  wrist=({wd[0]:+.0f},{wd[1]:+.0f},{wd[2]:+.0f})deg  grip={info['openness']*100:3.0f}%",
+            (16, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 230, 255), 1, cv2.LINE_AA,
         )
+        hint = "neutral: palm upright facing cam | [r] re-anchor  [q] quit" if self.a.mode == "external" else "neutral: palm down fwd | [r] re-anchor  [q] quit"
         cv2.putText(
             frame,
-            "keys: [r] re-anchor   [q] return to rest & quit",
-            (16, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA,
+            hint,
+            (16, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (170, 170, 170), 1, cv2.LINE_AA,
         )
         # Openness gauge bar on the right edge
         bar_h = h - 130
@@ -1212,6 +1753,14 @@ class VisionThread:
         cv2.rectangle(frame, (bx0, by0), (bx1, by1), (90, 90, 90), 1)
         fill_y = int(by1 - bar_h * clamp(info["openness"], 0.0, 1.0))
         cv2.rectangle(frame, (bx0 + 2, fill_y), (bx1 - 2, by1 - 2), (60, 210, 120), -1)
+
+        tut = info.get("tutorial")
+        if tut and tut.get("active"):
+            cv2.rectangle(frame, (8, h - 54), (w - 42, h - 8), (15, 41, 55), -1)
+            lbl = "TUTORIAL COMPLETE" if tut.get("completed") else f"STEP {tut['step_num']}/{tut['total_steps']}: {tut['title']}"
+            cv2.putText(frame, lbl, (16, h - 34), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (134, 239, 172), 1, cv2.LINE_AA)
+            cv2.putText(frame, str(tut.get("hint", ""))[:78], (16, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (226, 232, 240), 1, cv2.LINE_AA)
+        return frame
 
     @staticmethod
     def _render_arm_panel(cv2, np, h, info):
@@ -1383,7 +1932,7 @@ class VisionThread:
                             vis = cv2.resize(frame, (int(round(frame.shape[1] * sc)), 720))
                         else:
                             vis = frame.copy()
-                        self._draw_overlay(cv2, vis, obs, lms)
+                        vis = self._draw_overlay(cv2, vis, obs, lms)
                         if self.frame_cb:
                             self.frame_cb(vis)
                         if self.web_server or self.a.preview:
@@ -2055,7 +2604,7 @@ def recover(bus, q_rest, a, reason):
 
 
 def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
-                status_box=None, ctrl=None, on_status=None):
+                status_box=None, ctrl=None, on_status=None, tutorial=None):
     """Unified 100 Hz control loop: simulation is ALWAYS ON, real robot ARM/DISARM is on-demand.
 
     - sim_bus (MuJoCoBus or SimBus) lifts quickly to ready and follows the webcam hand continuously.
@@ -2229,10 +2778,15 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
         status_box["real_error"] = real_error
         status_box["bounds"] = ws.bounds
         status_box["openness"] = sim_follower.last_openness
-        status_box["p_goal"] = list(sim_follower.p_goal)
+        status_box["p_goal"] = list(sim_follower.tip_goal)
         active_pyr = (real_follower.pyr_cmd if (real_state == "armed" and real_follower is not None)
                       else sim_follower.pyr_cmd)
-        status_box["wrist_deg"] = [math.degrees(x) for x in active_pyr]
+        wdeg = [math.degrees(x) for x in active_pyr]
+        status_box["wrist_deg"] = wdeg
+        status_box["wrist_hints"] = wrist_level_hints(wdeg, mode=a.mode, mirror=a.mirror)
+        status_box["wrist_zeroed"] = (sim_follower.wrist_zero_R is not None)
+        if tutorial is not None:
+            status_box["tutorial"] = tutorial.snapshot()
 
         if real_state != "disarmed" and real_last:
             rq6 = [real_last.get(m, 0.0) for m in ARM_IDS]
@@ -2283,10 +2837,20 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             raise Abort(vis_err)
         now = time.monotonic()
 
+        if ctrl.consume_zero_wrist():
+            if sim_follower.zero_wrist_from_obs(obs):
+                print("  wrist zeroed: current hand posture calibrated as exact LEVEL (0, 0, 0)")
+            else:
+                print("  cannot zero wrist: hold hand clearly in camera view first")
+        if ctrl.consume_reset_wrist_zero():
+            sim_follower.reset_wrist_zero()
+            print("  wrist calibration reset to default neutral pose")
+
         # (A) Always step the simulation
         if ctrl.paused:
             sq6_des, sv6_des, sq7_des, sv7_des = list(sim_follower.q_cmd), [0.0] * 6, sim_follower.q7_cmd, 0.0
             sim_follower.v_cmd = [0.0, 0.0, 0.0]
+            sim_follower.w_cmd = [0.0, 0.0, 0.0]
             sim_follower.v7_cmd = 0.0
             sim_label = "paused"
         else:
@@ -2383,11 +2947,9 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                     real_lift_idx += 1
                     if real_lift_idx >= len(real_lift_pts):
                         real_follower = GestureFollower(ws, list(q6), q7, a)
-                        # If hand is already visible, begin the gentle engage ramp immediately!
-                        if obs is not None and (now - obs.timestamp) <= a.hand_stale_s:
-                            real_follower.seen_since = now - a.anchor_hold
+                        real_follower.start_engage_ramp(now)
                         real_state = "armed"
-                        print(f"  REAL ROBOT ARMED — gently ramping ({a.engage_s:g}s) to detected hand position!")
+                        print(f"  REAL ROBOT ARMED — gently ramping ({a.engage_s:g}s) to live sim/hand target!")
                 real_label = real_state
 
             elif real_state == "armed":
@@ -2395,7 +2957,15 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
                     start_real_disarm()
                     real_label = real_state
                 else:
-                    rq6, rv6, rq7, rv7 = real_follower.step(obs, now, wrist_enabled=ctrl.wrist_enabled)
+                    # Track sim_follower's EXACT shared goal (anchor + filters) so solid real robot
+                    # and cyan sim ghost never diverge in depth/position!
+                    real_active = (sim_follower.state in ("ramping", "tracking")) and (not ctrl.paused)
+                    rq6, rv6, rq7, rv7 = real_follower.step_to_goal(
+                        sim_follower.p_goal, sim_follower.pyr_goal, sim_follower.q7_goal,
+                        real_active, now, wrist_enabled=ctrl.wrist_enabled,
+                        hold_state=("paused" if ctrl.paused else sim_follower.state),
+                    )
+                    real_follower.last_openness = sim_follower.last_openness
                     q_des = rq6 + ([rq7] if use_gripper else [])
                     v_des = [x * a.vel_ff for x in (rv6 + ([rv7] if use_gripper else []))]
                     step_real_mit(q_des, 1.0, 1.0, v_des)
@@ -2434,6 +3004,12 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
             print(f"  [sim={sim_label} | real={real_label}]")
             prev_sim_label, prev_real_label = sim_label, real_label
 
+        if tutorial is not None:
+            sim_tip_now = K.tip([sim_last.get(m, sim_follower.q_cmd[m - 1]) for m in ARM_IDS])
+            sim_wdeg = [math.degrees(x) for x in sim_follower.pyr_cmd]
+            tutorial.update(now, DT, sim_label, sim_tip_now, sim_follower.last_openness, sim_wdeg,
+                            wrist_enabled=ctrl.wrist_enabled)
+
         publish_status(sim_label, real_label)
         if now - last_log >= 0.5:
             last_log = now
@@ -2458,12 +3034,21 @@ def run_unified(sim_bus, make_real_bus, vision_source, q_rest_sim, a,
     return real_worst if any(real_worst) else sim_worst
 
 
+def resolve_args(a):
+    """Apply mode-dependent CLI defaults (mirror ON by default in external view, OFF in pov)."""
+    if getattr(a, "mirror", None) is None:
+        a.mirror = (a.mode == "external")
+    return a
+
+
 def build_arg_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["pov", "external"], default=None,
                     help="camera placement: 'pov' (shoulder-mounted) or 'external' (facing the person)")
-    ap.add_argument("--mirror", action="store_true",
-                    help="external mode only: flip left/right (useful if the robot faces the person)")
+    ap.add_argument("--mirror", action="store_true", default=None,
+                    help="flip left/right like a mirror (default ON in external mode, OFF in pov mode)")
+    ap.add_argument("--no-mirror", action="store_false", dest="mirror",
+                    help="disable left/right mirroring in external mode (use anatomical robot left/right)")
     ap.add_argument("--list-cameras", action="store_true",
                     help="list detected webcams and supported resolutions/FPS, then exit")
     ap.add_argument("--camera", default="auto",
@@ -2489,6 +3074,7 @@ def build_arg_parser():
                     help="start with 3-DOF wrist tracking (J4 pitch, J5 yaw, J6 roll) OFF (level gripper)")
     ap.add_argument("--wrist-scale", type=float, default=1.0, help="wrist orientation gain (default 1.0)")
     ap.add_argument("--max-wrist-speed", type=float, default=1.2, help="max wrist joint speed J4-J6 (rad/s)")
+    ap.add_argument("--max-wrist-accel", type=float, default=5.0, help="max wrist angular accel J4-J6 (rad/s^2)")
     ap.add_argument("--wrist-roll", action="store_true", help=argparse.SUPPRESS)
 
     ap.add_argument("--max-tip-speed", type=float, default=0.20, help="max gripper-tip speed (m/s)")
@@ -2507,6 +3093,8 @@ def build_arg_parser():
     ap.add_argument("--hand-stale-s", type=float, default=0.20, help="max age of hand observation (s)")
     ap.add_argument("--auto-arm", action="store_true",
                     help="arm immediately on startup instead of waiting for ARM in the browser UI")
+    ap.add_argument("--tutorial", action="store_true",
+                    help="open the interactive guided walkthrough for new users on startup")
 
     ap.add_argument("--no-gripper", action="store_true", help="arm only (J1-J6); do not enable J7 gripper")
     ap.add_argument("--gripper-closed-rad", type=float, default=0.0, help="J7 motor angle when closed (rad)")
@@ -2532,6 +3120,7 @@ def main():
         return
     if not a.mode:
         sys.exit("error: --mode {pov,external} is required (or pass --list-cameras)")
+    resolve_args(a)
     if not 0.0 <= a.vel_ff <= 1.0:
         sys.exit("--vel-ff must be between 0 and 1")
     if a.gripper_open_rad <= a.gripper_closed_rad or a.gripper_open_rad > 4.8:
@@ -2555,14 +3144,18 @@ def main():
             "real_error": "", "tip": K.tip([0.0] * 6), "openness": 0.0, "q7_deg": 0.0,
         }
         ctrl = ArmControl(start_armed=a.auto_arm, wrist_enabled=not a.no_wrist)
-        web_srv = WebPreviewServer(a.web_preview, ctrl=ctrl, status_cb=lambda: dict(status_box))
+        tutorial = TutorialGuide(
+            mode=a.mode, mirror=a.mirror, use_gripper=use_gripper,
+            use_wrist=not a.no_wrist, active=a.tutorial,
+        )
+        web_srv = WebPreviewServer(a.web_preview, ctrl=ctrl, status_cb=lambda: dict(status_box), tutorial=tutorial)
         web_srv.start()
         print(f"Unified Sim + Real-Robot Web UI listening at http://0.0.0.0:{a.web_preview}/")
         vis = VisionThread(a, lambda: dict(status_box), web_server=web_srv)
         try:
             vis.start()
             make_real = lambda: connect_real_bus(a.iface, active_ids, kp_list, kd_list, use_gripper)
-            worst = run_unified(sim_bus, make_real, vis, q_rest_sim, a, status_box=status_box, ctrl=ctrl)
+            worst = run_unified(sim_bus, make_real, vis, q_rest_sim, a, status_box=status_box, ctrl=ctrl, tutorial=tutorial)
         except (Abort, OSError) as e:
             print(f"\nABORT: {e}")
             sys.exit(2)

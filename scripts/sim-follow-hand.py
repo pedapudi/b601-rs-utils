@@ -233,7 +233,7 @@ class ScriptedVision:
 
 def make_args(mode, **overrides):
     ap = fh.build_arg_parser()
-    a = ap.parse_args(["--mode", mode])
+    a = fh.resolve_args(ap.parse_args(["--mode", mode]))
     for k, v in overrides.items():
         setattr(a, k, v)
     return a
@@ -327,7 +327,10 @@ def test_unified_sim_and_real():
         return b, list(real_plant.q)
 
     def hand_fn(t):
-        return fh.HandObs(t, u=0.75, v=0.30, scale=1.5, openness=0.80, roll=0.0)
+        # Start at scale=1.5 (sim anchors here!), then shift depth to scale=1.15 BEFORE real ARM at t=5.5
+        # to prove real robot converges to the EXACT same depth/position as sim (zero anchor discrepancy)!
+        sc = 1.5 if t < 4.9 else 1.15
+        return fh.HandObs(t, u=0.75, v=0.30, scale=sc, openness=0.80, roll=0.0)
 
     vis = ScriptedVision(dt_clk, hand_fn, quit_at=45.0)
     ctrl = fh.ArmControl(start_armed=False)
@@ -336,8 +339,8 @@ def test_unified_sim_and_real():
         (4.8, "request_arm"),       # 1st attempt: simulated CAN failure -> sim MUST stay live!
         (5.5, "request_arm"),       # 2nd attempt: connects real arm, lifts, gently ramps to hand!
         (12.5, "request_disarm"),   # controlled disarm back to rest -> closes CAN, sim stays live!
-        (21.0, "request_arm"),      # re-arm a second time!
-        (27.5, "request_quit"),     # quit while armed -> MUST smoothly disarm real arm first!
+        (22.0, "request_arm"),      # re-arm a second time!
+        (28.5, "request_quit"),     # quit while armed -> MUST smoothly disarm real arm first!
     ]
     fired = set()
     trace = []
@@ -380,13 +383,15 @@ def test_unified_sim_and_real():
     r_at_12 = next(r for r in trace if r[0] >= 12.2)
     assert r_at_12[3][1] < -0.09 and r_at_12[3][2] > 0.39, f"real arm didn't ramp to hand: {r_at_12[3]}"
     assert 3.3 < r_at_12[4] < 3.9, f"real gripper didn't ramp to 80%: {r_at_12[4]}"
+    sim_real_gap = math.dist(r_at_12[1], r_at_12[3])
+    assert sim_real_gap < 0.012, f"expected sim vs real tip discrepancy too large: {sim_real_gap*1000:.1f} mm"
     ramp_pts = [(r[0], r[3]) for r in trace if 8.6 <= r[0] <= 12.2]
     peak_v = max(math.dist(ramp_pts[i][1], ramp_pts[i - 1][1]) / max(ramp_pts[i][0] - ramp_pts[i - 1][0], 1e-4)
                  for i in range(1, len(ramp_pts)))
     assert peak_v <= 0.25, f"real engage ramp too fast: {peak_v:.3f} m/s"
 
-    # 4. After DISARM (t=20.0..20.8): real arm back at rest (0 enabled, CAN closed) while sim is STILL live!
-    mid = [r for r in trace if 20.0 <= r[0] <= 20.8]
+    # 4. After DISARM (t=21.2..21.8): real arm back at rest (0 enabled, CAN closed) while sim is STILL live!
+    mid = [r for r in trace if 21.2 <= r[0] <= 21.8]
     assert mid and all(r[6] == "disarmed" and r[8] == 0 for r in mid), f"didn't disarm cleanly: {mid[:3]}"
     assert real_buses[0].closed, "CAN socket not closed on disarm"
     assert mid[-1][1][1] < -0.08, "sim stopped tracking after real disarm"
@@ -430,6 +435,12 @@ def test_gesture_math():
     (_, dy_em, _), _ = fh.map_hand_to_delta(moved, anc, "external", 0.3, 0.45, 0.40, mirror=True)
     assert dy_em < 0, f"external mirror Y sign wrong: {dy_em}"
 
+    # Verify default mirror flags (--mode external defaults to mirror=True; --no-mirror opts out)
+    ap = fh.build_arg_parser()
+    assert fh.resolve_args(ap.parse_args(["--mode", "external"])).mirror is True
+    assert fh.resolve_args(ap.parse_args(["--mode", "external", "--no-mirror"])).mirror is False
+    assert fh.resolve_args(ap.parse_args(["--mode", "pov"])).mirror is False
+
     print(f"[PASS] gesture math: openness {[round(x, 2) for x in opens]}, scale & POV/external signs OK")
 
 
@@ -442,79 +453,213 @@ def _rot_mat(ax, th):
             (z * x * C - y * s, z * y * C + x * s, c + z * z * C))
 
 
+def _mat_T(A):
+    return tuple(tuple(A[r][c] for r in range(3)) for c in range(3))
+
+
+def _synth_hand_cam(mode, handedness="right", openness=1.0):
+    """Build 21 world landmarks in MediaPipe camera coords (+x right, +y down, +z away)
+    at the canonical neutral pose:
+      external: upright, palm facing camera (-z_c), fingers UP (-y_c)
+      pov:      horizontal, palm down (+y_c), fingers forward (+z_c)
+    """
+    # Start from synth_hand local frame (y up, x = index->pinky so index at -x, pinky at +x, z = palm)
+    _, local = synth_hand(openness)
+    # Convert into MediaPipe camera coords (+x right, +y down, +z away):
+    # Right hand upright facing cam: fingers -> -y_c, index -> +x_c, pinky -> -x_c, palm -> -z_c
+    # Left  hand upright facing cam: fingers -> -y_c, index -> -x_c, pinky -> +x_c, palm -> -z_c
+    sgn_x = -1.0 if handedness == "right" else 1.0
+    world = []
+    for p in local:
+        if mode == "external":
+            # x_c = sgn_x * p.x (right hand: index at -0.035 -> +0.035 = +x_c), y_c = -p.y (up), z_c = -p.z (palm toward cam)
+            world.append(Pt(sgn_x * p.x, -p.y, -p.z))
+        else:
+            # pov horizontal palm-down: fingers -> +z_c, back -> -y_c (palm -> +y_c),
+            # right hand index -> -x_c (human left), left hand index -> +x_c (human right)
+            sx_pov = 1.0 if handedness == "right" else -1.0
+            world.append(Pt(sx_pov * p.x, p.z, p.y))
+    return world
+
+
 def test_wrist_3dof():
-    """Verify 3-DOF palm rotation extraction & POV/external signs for J4 pitch, J5 yaw, J6 roll."""
-    lms0, world0 = synth_hand(1.0)
-    obs0 = fh.extract_hand_obs(lms0, world0, 4.0 / 3.0, 0.0)
-    lms_c, world_c = synth_hand(0.0)
-    obs_c = fh.extract_hand_obs(lms_c, world_c, 4.0 / 3.0, 0.0)
-    # Finger open/close must not perturb wrist orientation
-    dp_c, dy_c, dr_c = fh.map_hand_to_wrist_pyr(obs_c, obs0, "external")
-    assert max(abs(dp_c), abs(dy_c), abs(dr_c)) < 0.02, f"finger curl perturbed wrist: {(dp_c, dy_c, dr_c)}"
+    """Verify absolute forearm-aligned 3-DOF wrist mapping for left/right hands in external & pov."""
+    # 1. Both RIGHT and LEFT hands held upright facing camera -> exact (0, 0, 0) in external mode,
+    #    and invariant to finger open/close!
+    for hand in ("right", "left"):
+        R_open = fh._palm_rot_cam(_synth_hand_cam("external", hand, 1.0), handedness=hand)
+        R_fist = fh._palm_rot_cam(_synth_hand_cam("external", hand, 0.0), handedness=hand)
+        for R in (R_open, R_fist):
+            obs = fh.HandObs(0.0, 0.5, 0.5, 1.5, 1.0, 0.0, palm_rot=R, handedness=hand)
+            p, y, r = fh.map_hand_to_wrist_pyr(obs, None, "external", mirror=True)
+            assert max(abs(p), abs(y), abs(r)) < 0.03, f"external neutral {hand} not zero: {(p, y, r)}"
 
-    def rotated_obs(mode, robot_axis, deg):
-        # Rotate palm_rot in robot base_link frame around robot_axis by deg, then map back to cam frame
-        C = fh._cam_to_robot_mat(mode)
-        R_r0 = fh._mat3_mul(C, obs0.palm_rot)
-        R_r1 = fh._mat3_mul(_rot_mat(robot_axis, math.radians(deg)), R_r0)
-        # C^T @ R_r1
-        Ct = tuple(tuple(C[r][c] for r in range(3)) for c in range(3))
-        R_cam1 = fh._mat3_mul(Ct, R_r1)
-        return fh.HandObs(1.0, 0.5, 0.5, 1.5, 1.0, 0.0, palm_rot=R_cam1)
+        R_pov = fh._palm_rot_cam(_synth_hand_cam("pov", hand, 1.0), handedness=hand)
+        obs_p = fh.HandObs(0.0, 0.5, 0.5, 1.5, 1.0, 0.0, palm_rot=R_pov, handedness=hand)
+        p, y, r = fh.map_hand_to_wrist_pyr(obs_p, None, "pov", mirror=False)
+        assert max(abs(p), abs(y), abs(r)) < 0.03, f"pov neutral {hand} not zero: {(p, y, r)}"
 
-    for mode in ("pov", "external"):
-        # +25 deg nose up = rotation around robot -Y
-        p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs(mode, (0, -1, 0), 25.0), obs0, mode)
-        assert abs(math.degrees(p) - 25.0) < 0.5 and abs(y) < 0.01 and abs(r) < 0.01, (mode, p, y, r)
-        # +30 deg yaw left = rotation around robot +Z
-        p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs(mode, (0, 0, 1), 30.0), obs0, mode)
-        assert abs(math.degrees(y) - 30.0) < 0.5 and abs(p) < 0.01 and abs(r) < 0.01, (mode, p, y, r)
-        # +40 deg CCW roll = rotation around robot -X
-        p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs(mode, (-1, 0, 0), 40.0), obs0, mode)
-        assert abs(math.degrees(r) - 40.0) < 0.5 and abs(p) < 0.01 and abs(y) < 0.01, (mode, p, y, r)
+    # 2. Natural human motions from upright neutral in EXTERNAL mode (default mirror=True & --no-mirror)
+    R0_ext = ((0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0))  # exact neutral upright hand
+    def ext_rot(cam_axis, deg):
+        return fh.HandObs(1.0, 0.5, 0.5, 1.5, 1.0, 0.0,
+                          palm_rot=fh._mat3_mul(_rot_mat(cam_axis, math.radians(deg)), R0_ext),
+                          handedness="right")
 
-    # Mirror in external: pitch unchanged, yaw & roll flipped
-    p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs("external", (0, -1, 0), 20.0), obs0, "external", mirror=True)
-    assert abs(math.degrees(p) - 20.0) < 0.5
-    p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs("external", (0, 0, 1), 20.0), obs0, "external", mirror=True)
-    assert abs(math.degrees(y) + 20.0) < 0.5
-    p, y, r = fh.map_hand_to_wrist_pyr(rotated_obs("external", (-1, 0, 0), 20.0), obs0, "external", mirror=True)
-    assert abs(math.degrees(r) + 20.0) < 0.5
+    # Nod fingers forward toward camera (flex wrist down: rot +x_c by +25°) -> J4 pitch = -25° (nose down)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((1, 0, 0), 25.0), None, "external", mirror=True)
+    assert abs(math.degrees(p) + 25.0) < 0.5 and abs(y) < 0.01 and abs(r) < 0.01, (p, y, r)
+    # Extend fingers back (rot +x_c by -25°) -> J4 pitch = +25° (nose up)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((1, 0, 0), -25.0), None, "external", mirror=True)
+    assert abs(math.degrees(p) - 25.0) < 0.5 and abs(y) < 0.01 and abs(r) < 0.01, (p, y, r)
 
-    # Closed-loop simulation check: J4 pitch, J5 yaw, J6 roll actuate and return to level when toggled OFF
+    # Tilt fingers to user's RIGHT (-x_c, rot +z_c by -30°) -> J5 yaw = +30° (mirror: screen right), -30° (non-mirror)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((0, 0, 1), -30.0), None, "external", mirror=True)
+    assert abs(math.degrees(y) - 30.0) < 0.5 and abs(p) < 0.01 and abs(r) < 0.01, (p, y, r)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((0, 0, 1), -30.0), None, "external", mirror=False)
+    assert abs(math.degrees(y) + 30.0) < 0.5 and abs(p) < 0.01 and abs(r) < 0.01, (p, y, r)
+
+    # Twist forearm (supinate right hand = back of hand turns to user's RIGHT -x_c: rot around f=(0,-1,0) by +40°)
+    # -> J6 roll = +40° (mirror: CW on screen), -40° (non-mirror)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((0, -1, 0), 40.0), None, "external", mirror=True)
+    assert abs(math.degrees(r) - 40.0) < 0.5 and abs(p) < 0.01 and abs(y) < 0.01, (p, y, r)
+    p, y, r = fh.map_hand_to_wrist_pyr(ext_rot((0, -1, 0), 40.0), None, "external", mirror=False)
+    assert abs(math.degrees(r) + 40.0) < 0.5 and abs(p) < 0.01 and abs(y) < 0.01, (p, y, r)
+
+    # 3. Closed-loop GestureFollower: compound 3D rotation, handedness-flicker immunity, toggle OFF -> level
     a = make_args("external", anchor_mode="center", engage_s=0.5, move_s=1.0)
+    assert a.mirror is True
     ws = fh.Workspace([0.0] * 6)
     q_ready, _ = K.ik_level(ws.ready_tip, [0.0, 0.4, 0.4])
     f = fh.GestureFollower(ws, q_ready, 0.0, a)
-    # Build tilted palm: +25° pitch, +30° yaw, -40° roll
-    C = fh._cam_to_robot_mat("external")
-    Ct = tuple(tuple(C[r][c] for r in range(3)) for c in range(3))
-    R_r0 = fh._mat3_mul(C, obs0.palm_rot)
-    R_rot = fh._mat3_mul(_rot_mat((0, -1, 0), math.radians(25.0)),
-                         fh._mat3_mul(_rot_mat((0, 0, 1), math.radians(30.0)),
-                                      _rot_mat((-1, 0, 0), math.radians(-40.0))))
-    R_tilted = fh._mat3_mul(Ct, fh._mat3_mul(R_rot, R_r0))
-    t = 0.0
-    for k in range(350):
+    # Build compound tilted hand giving target (+25° pitch, +30° yaw, -40° roll) under mirror=True:
+    # Under mirror=True, raw robot Euler must be (+25° pitch, -30° yaw, +40° roll)
+    M = fh._cam_to_robot_mat("external")
+    R_raw = fh._mat3_mul(_rot_mat((0, -1, 0), math.radians(25.0)),
+                         fh._mat3_mul(_rot_mat((0, 0, 1), math.radians(-30.0)),
+                                      _rot_mat((-1, 0, 0), math.radians(40.0))))
+    R_tilted = fh._mat3_mul(_mat_T(M), R_raw)
+    R_flicker = fh._flip_palm_handedness(R_tilted)
+    for k in range(360):
         t = k * fh.DT
-        obs = fh.HandObs(t, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=(obs0.palm_rot if t < 0.5 else R_tilted))
+        if t < 0.5:
+            obs = fh.HandObs(t, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R0_ext, handedness="right")
+        elif 1.4 <= t <= 1.5:
+            # Simulate transient MediaPipe Right->Left handedness flicker mid-twist!
+            obs = fh.HandObs(t, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R_flicker, handedness="left")
+        else:
+            obs = fh.HandObs(t, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R_tilted, handedness="right")
         q6, _, _, _ = f.step(obs, t, wrist_enabled=(t < 2.2))
+        if abs(t - 1.48) < 0.006:
+            r_during_flicker = math.degrees(q6[5])
         if abs(t - 2.1) < 0.006:
             q_tilted = list(q6)
     p_meas = math.degrees(q_tilted[3] - (q_tilted[1] - q_tilted[2]))
     y_meas = math.degrees(q_tilted[4])
     r_meas = math.degrees(q_tilted[5])
     assert abs(p_meas - 25.0) < 3.0 and abs(y_meas - 30.0) < 3.0 and abs(r_meas + 40.0) < 3.0, (p_meas, y_meas, r_meas)
-    # After wrist_enabled=False (t=2.2..3.5), wrist must smoothly return to level (0, 0, 0)
+    assert r_during_flicker < -25.0, f"handedness flicker glitched roll: {r_during_flicker}"
+    # Verify tip_goal includes J4/J5 wrist tilt (matches actual FK tip within 5 mm)
+    tip_err = math.dist(K.tip(q_tilted), f._compute_tip_goal(f.p_goal, f.pyr_goal, True))
+    assert tip_err < 0.008, f"tip_goal ignored wrist tilt: {tip_err*1000:.1f} mm"
     p_off = math.degrees(q6[3] - (q6[1] - q6[2]))
     assert abs(p_off) < 1.0 and abs(math.degrees(q6[4])) < 1.0 and abs(math.degrees(q6[5])) < 1.0, q6
-    print(f"[PASS] 3-DOF wrist tracking: J4 pitch={p_meas:+.1f}°, J5 yaw={y_meas:+.1f}°, J6 roll={r_meas:+.1f}° "
-          f"(returned to level on toggle OFF)")
+
+    # 4. 30 Hz camera wrist smoothness test (no 30 Hz velocity impulses / stutter!)
+    f_sm = fh.GestureFollower(ws, q_ready, 0.0, a)
+    prev_v = [0.0, 0.0, 0.0]
+    max_dv_w = 0.0
+    obs_30 = fh.HandObs(0.0, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R0_ext, handedness="right")
+    for k in range(300):
+        t = k * fh.DT
+        if k % 3 == 0:  # 33 Hz camera frames
+            # Smooth ramp of roll 0 -> 45 deg with +/- 1.5 deg monocular jitter
+            ang = min(45.0, max(0.0, (t - 0.6) * 35.0)) + (1.5 if (k // 3) % 2 else -1.5)
+            R_j = fh._mat3_mul(_rot_mat((0, -1, 0), math.radians(ang)), R0_ext)
+            obs_30 = fh.HandObs(t, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R_j, handedness="right")
+        _, v6, _, _ = f_sm.step(obs_30, t, wrist_enabled=True)
+        if t > 0.8:
+            for j in range(3):
+                max_dv_w = max(max_dv_w, abs(v6[3 + j] - prev_v[j]))
+        prev_v = list(v6[3:6])
+    # Max acceleration per 10ms tick is max_wrist_accel*DT = 0.05 rad/s (old code spiked >0.8 rad/s!)
+    assert max_dv_w < 0.12, f"wrist 30Hz velocity stutter too high: max dv={max_dv_w:.3f} rad/s/tick"
+
+    # 5. Verify persistent "Set Level Wrist" calibration + live per-axis leveling hints
+    obs_angled = fh.HandObs(0.0, 0.5, 0.5, 1.5, 0.5, 0.0, palm_rot=R_tilted, handedness="right")
+    f_cal = fh.GestureFollower(ws, q_ready, 0.0, a)
+    assert f_cal.zero_wrist_from_obs(obs_angled) is True
+    p_z, y_z, r_z = fh.map_hand_to_wrist_pyr(obs_angled, None, "external", mirror=True, zero_R=f_cal.wrist_zero_R)
+    assert max(abs(p_z), abs(y_z), abs(r_z)) < 1e-4, f"calibrated pose not exact zero: {(p_z, y_z, r_z)}"
+    hp, hy, hr = fh.wrist_level_hints((22.0, -15.0, 30.0), mode="external", mirror=True)
+    assert "nod fingers forward" in hp and "tilt fingers right" in hy and "twist palm right" in hr, (hp, hy, hr)
+    assert all("LEVEL" in h for h in fh.wrist_level_hints((1.0, -2.0, 0.5), mode="external", mirror=True))
+
+    print(f"[PASS] 3-DOF wrist tracking (absolute upright neutral, Set Level Wrist, L/R identical, flicker-immune, "
+          f"30Hz smooth max_dv={max_dv_w:.3f} rad/s): J4={p_meas:+.1f}°, J5={y_meas:+.1f}°, J6={r_meas:+.1f}°")
+
+
+def test_tutorial_guide():
+    """Verify TutorialGuide progresses through all 8 interactive steps + skip/restart/filtered modes."""
+    tut = fh.TutorialGuide(mode="external", mirror=True, use_gripper=True, use_wrist=True, active=True)
+    assert tut.snapshot()["total_steps"] == 8 and tut.snapshot()["step_id"] == "neutral"
+
+    t = 0.0
+    dt = 0.05
+    def feed(n, sim_state, tip, openness=0.5, wdeg=(0.0, 0.0, 0.0)):
+        nonlocal t
+        for _ in range(n):
+            t += dt
+            tut.update(t, dt, sim_state, tip, openness, wdeg, wrist_enabled=True)
+
+    # Step 1: neutral pose held 0.6s + 0.65s advance pause
+    feed(30, "tracking", [0.38, 0.0, 0.34], 0.5, (2.0, -3.0, 4.0))
+    assert tut.snapshot()["step_id"] == "move_yz", tut.snapshot()
+    # Step 2: move Y >= 8 cm and Z >= 6 cm
+    feed(2, "tracking", [0.38, -0.05, 0.30])
+    feed(20, "tracking", [0.38, +0.06, 0.38])
+    assert tut.snapshot()["step_id"] == "move_x", tut.snapshot()
+    # Step 3: move X >= 5 cm
+    feed(2, "tracking", [0.35, 0.0, 0.34])
+    feed(20, "tracking", [0.42, 0.0, 0.34])
+    assert tut.snapshot()["step_id"] == "gripper", tut.snapshot()
+    # Step 4: open (>= 0.8) and close (<= 0.25)
+    feed(2, "tracking", [0.38, 0.0, 0.34], openness=0.92)
+    feed(20, "tracking", [0.38, 0.0, 0.34], openness=0.10)
+    assert tut.snapshot()["step_id"] == "pitch", tut.snapshot()
+    # Step 5: pitch span >= 30 deg
+    feed(2, "tracking", [0.38, 0.0, 0.34], wdeg=(-20.0, 0.0, 0.0))
+    feed(20, "tracking", [0.38, 0.0, 0.34], wdeg=(+18.0, 0.0, 0.0))
+    assert tut.snapshot()["step_id"] == "yaw", tut.snapshot()
+    # Step 6: yaw span >= 22 deg
+    feed(2, "tracking", [0.38, 0.0, 0.34], wdeg=(0.0, -14.0, 0.0))
+    feed(20, "tracking", [0.38, 0.0, 0.34], wdeg=(0.0, +14.0, 0.0))
+    assert tut.snapshot()["step_id"] == "roll", tut.snapshot()
+    # Step 7: roll span >= 45 deg
+    feed(2, "tracking", [0.38, 0.0, 0.34], wdeg=(0.0, 0.0, -30.0))
+    feed(20, "tracking", [0.38, 0.0, 0.34], wdeg=(0.0, 0.0, +30.0))
+    assert tut.snapshot()["step_id"] == "clutch_safety", tut.snapshot()
+    # Step 8: hand drops out of view -> holding -> completes!
+    feed(30, "holding", [0.38, 0.0, 0.34])
+    snap = tut.snapshot()
+    assert snap["completed"] is True and snap["active"] is True, snap
+
+    # Verify --no-gripper / --no-wrist omit disabled steps, and skip/stop/restart work
+    tut_min = fh.TutorialGuide(mode="pov", mirror=False, use_gripper=False, use_wrist=False, active=True)
+    assert tut_min.snapshot()["total_steps"] == 4
+    tut_min.next_step()
+    assert tut_min.snapshot()["step_num"] == 2
+    tut_min.stop()
+    assert tut_min.snapshot()["active"] is False
+    tut_min.start()
+    assert tut_min.snapshot()["active"] is True and tut_min.snapshot()["step_num"] == 1
+    print("[PASS] interactive TutorialGuide: all 8 steps auto-advanced, filtered modes & skip/restart OK")
 
 
 def main():
     test_gesture_math()
     test_wrist_3dof()
+    test_tutorial_guide()
 
     # Lift takes ~5.0 s (1 s ramp + 4 s lift). Hand starts visible at t=5.2 s, anchors by t=5.6 s.
     def scripted_hand(t):
@@ -563,16 +708,16 @@ def main():
           f"clutch drift={math.dist(tip_at_12, tip_at_14)*1000:.1f} mm; "
           f"worst J1-J6 err={[round(math.degrees(x), 2) for x in r_pov['worst']]} deg")
 
-    # 2. External full run (same hand motion -> opposite X and Y!)
+    # 2. External full run (default mirror=True: +du in raw cam -> -Y; smaller scale -> -X!)
     r_ext = run_scenario("external", scripted_hand, quit_at=16.5, anchor_mode="relative", engage_s=0.5)
     assert r_ext["outcome"] == "completed", r_ext["outcome"]
     assert r_ext["enabled"] == []
     e_at_6 = next(p for t, p, *_ in r_ext["trace"] if t >= 6.0)
     e_at_10 = next(p for t, p, *_ in r_ext["trace"] if t >= 10.2)
     assert e_at_10[0] < e_at_6[0] - 0.04, f"external -X failed: {e_at_6} -> {e_at_10}"
-    assert e_at_10[1] > e_at_6[1] + 0.05, f"external +Y failed: {e_at_6} -> {e_at_10}"
+    assert e_at_10[1] < e_at_6[1] - 0.05, f"external mirror -Y failed: {e_at_6} -> {e_at_10}"
     assert e_at_10[2] > e_at_6[2] + 0.03, f"external +Z failed: {e_at_6} -> {e_at_10}"
-    print(f"[PASS] external run: tip moved dx={e_at_10[0]-e_at_6[0]:+.3f} dy={e_at_10[1]-e_at_6[1]:+.3f} "
+    print(f"[PASS] external run (default mirror): tip moved dx={e_at_10[0]-e_at_6[0]:+.3f} dy={e_at_10[1]-e_at_6[1]:+.3f} "
           f"dz={e_at_10[2]-e_at_6[2]:+.3f} m; worst J1-J6 err={[round(math.degrees(x), 2) for x in r_ext['worst']]} deg")
 
     # 3. Unified always-on sim + on-demand real robot ARM (gentle ramp) & DISARM

@@ -30,13 +30,20 @@ Both `follow-hand.py` and `sim-follow-hand-3d.py` probe V4L2 capabilities direct
 
 The arm's `base_link` frame has `+X` forward, `+Y` robot left, and `+Z` up.
 
-| Mode | Camera placement | Image right (`+u`) | Image up (`-v`) | Hand moves closer (larger palm) |
-|---|---|---|---|---|
-| `--mode pov` | Shoulder-mounted, looking forward along human reach | `-Y` (robot right) | `+Z` (up) | `-X` (pull back; reaching away = `+X` forward) |
-| `--mode external` | Facing the human (desk/laptop webcam) | `+Y` (person's left; add `--mirror` to flip) | `+Z` (up) | `+X` (reach forward toward camera) |
+| Mode | Camera placement | Left/Right default | Neutral hand posture (`0, 0, 0` level wrist) |
+|---|---|---|---|
+| `--mode external` | Facing the human (desk/laptop webcam) | **Mirrored** (your right → screen right; pass `--no-mirror` for anatomical robot left/right) | **Hand upright, palm facing camera, fingers UP** (forearm vertical) |
+| `--mode pov` | Shoulder-mounted, looking forward along human reach | Non-mirrored (camera right → robot right `-Y`) | **Hand horizontal, palm down, fingers forward** (forearm horizontal) |
 
 - **Depth (`X`)** is estimated from a pose-invariant apparent palm scale built from the rigid metacarpal landmarks (`0, 5, 9, 13, 17`), so curling or opening fingers does not shift the arm target. Pass `--scale-x 0` to lock X for 2D-only testing.
-- **3-DOF Wrist Orientation (`J4` pitch, `J5` yaw, `J6` roll):** enabled by default (`--no-wrist` starts level-only; toggleable live in both the Viser 3D checkbox and the 2D Web UI `Wrist: ON/OFF` button). Computed from the relative 3D rotation matrix `R_curr @ R_anchor.T` of the rigid palm landmarks in `hand_world_landmarks` (gimbal-lock free for any neutral hand pose, invariant to finger open/close), filtered with One-Euro filters, smoothly interpolated during the `--engage-s` ramp, and safely clamped (`±54°` pitch, `±70°` yaw, `±110°` roll, plus a table-height floor guard).
+- **3-DOF Wrist Orientation (`J4` pitch, `J5` yaw, `J6` roll):** enabled by default (`--no-wrist` starts level-only; toggleable live in both the Viser 3D checkbox and the 2D Web UI `Wrist: ON/OFF` button).
+  - **Absolute neutral pose** (in default `--anchor-mode center`, handedness-normalized so both left and right hands behave identically; `--anchor-mode relative` anchors to entry pose instead):
+    - In **`external` view** (forearm-aligned from upright palm-facing-camera neutral):
+      - **Nod fingers forward / back** (wrist flex / extend) → **`J4` pitch** (nose down / up)
+      - **Tilt fingers sideways** (radial / ulnar deviation) → **`J5` yaw** (left / right)
+      - **Twist forearm** (pronation / supination — turning palm/wrist around forearm axis) → **`J6` roll** (spin gripper jaws ±110°)
+    - In **`pov` view** (horizontal palm-down neutral): 1:1 anatomical pitch, yaw, and roll.
+  - Filtered with One-Euro filters, protected against mid-twist handedness label flicker, smoothly interpolated during the `--engage-s` ramp, and safely clamped (`±54°` pitch, `±70°` yaw, `±110°` roll, plus a table-height floor guard).
 - **Gripper (`J7`)** interpolates smoothly between `--gripper-closed-rad` (`0.0` rad) and `--gripper-open-rad` (`4.5` rad) using 3D finger extension + PIP straightness ratios. Soft default gains (`kp=15`, `kd=0.5`) avoid stalling when grasping objects; pass `--no-gripper` to run J1–J6 only.
 
 ## Usage
@@ -46,14 +53,18 @@ The arm's `base_link` frame has `+X` forward, `+Y` robot left, and `+Z` up.
 1. **Interactive 3D MuJoCo + Viser UI** *(recommended — open `http://127.0.0.1:8080/`)*:
    ```bash
    .venv/bin/python scripts/sim-follow-hand-3d.py --mode external --res=1080p
+   # new user? launch straight into the interactive 8-step walkthrough:
+   .venv/bin/python scripts/sim-follow-hand-3d.py --mode external --res=1080p --tutorial
    # or shoulder-mounted POV:
    .venv/bin/python scripts/sim-follow-hand-3d.py --mode pov --res=1080p
    ```
+   - **Interactive Walkthrough / Tutorial:** Pass `--tutorial` or open the **`Tutorial`** tab → **`Start / Restart`** in the browser sidebar (or click **`Tutorial`** in the 2D Web UI) for a live 8-step guided practice in simulation—neutral pose, left/right/up/down, forward/back depth, gripper open/close, J4 pitch, J5 yaw, J6 roll, and clutch hold + arming safety—with automatic progress detection and Next/Skip controls.
+   - **Floating Webcam & Wrist Leveling:** The live webcam stream floats in its own draggable top-left window. In the **`Control`** tab, color-coded `J4 Pitch` / `J5 Yaw` / `J6 Roll` leveling cues show which hand motion levels each axis, and **`Set Level Here`** calibrates your comfortable hand posture as exact `(0°, 0°, 0°)` level (persisting across clutches; **`Reset Zero`** clears it).
    - The 3D MuJoCo simulation starts **immediately live** following your webcam hand (works even with no CAN adapter or arm powered off).
-   - When ready to engage the physical arm (base clamped, 1 m clear, arm at rest, `./scripts/can-up.sh` run, operator at 48 V switch), click **`ARM REAL ROBOT (Ramp to Hand)`** in the Viser sidebar:
+   - When ready to engage the physical arm (base clamped, 1 m clear, arm at rest, `./scripts/can-up.sh` run, operator at 48 V switch), click **`ARM`**:
      - Connects to `can0`, checks `J1–J6` at rest (`< 4°`) and `run_mode == 0` (if CAN isn't ready, shows the error in the UI without stopping the simulation).
-     - Enables `J1–J7`, lifts off the stops, and **gently ramps/interpolates** (`--engage-s 2.0 s`) the solid real arm straight onto the detected hand position while showing the always-on simulation as a translucent cyan ghost.
-   - Click **`DISARM REAL ROBOT (Return to Rest)`** anytime to smoothly glide the real arm back to rest closing the gripper, fade torque onto the stops, disable all real motors, and release `can0` — while the 3D simulation keeps running live.
+     - Enables `J1–J7`, lifts off the stops, and **gently ramps/interpolates** (`--engage-s 2.0 s`) the solid arm onto the exact live simulation target while showing the always-on simulation as a translucent cyan ghost.
+   - Click **`DISARM (Return to Rest)`** anytime to smoothly glide back to rest closing the gripper, fade torque onto the stops, disable all motors, and release `can0` — while the 3D simulation keeps running live.
 
 2. **Lightweight 2D side-by-side Web UI** *(same unified always-on sim + on-demand real ARM/DISARM toolbar)*:
    ```bash

@@ -34,7 +34,7 @@ The [friction solver documentation](https://mujoco.readthedocs.io/en/stable/comp
 From the workstation checkout, try the command sequence over a real SSH connection with the lightweight simulated arm first. Bragg needs the checkout in `~/git/b601-rs-utils`, its Python environment and working noninteractive SSH authentication.
 
 ```bash
-python3 scripts/hand-guide.py --ssh-control bragg.lan --return-on-loss
+python3 scripts/hand-guide.py --ssh-control bragg.lan
 ```
 
 The workstation runs the interactive client. SSH carries commands and feedback. Bragg runs an independent process that owns the CAN loop and handles link loss. The SSH mode does not read a keyboard device on Bragg. The local keyboard and gamepad mode remains available separately.
@@ -53,10 +53,27 @@ Type commands one at a time after seeing the corresponding state. One guide inte
 
 ### What happens when SSH fails
 
-- With **`--return-on-loss`**, authorizing the lift also authorizes the checked descent on disconnect. This mode assumes the operator keeps the whole work area clear. It has no sensor to verify human clearance. The guide interval lasts at most two seconds including the fade, bounding free motion to about one second for commissioning. An encoder change over 1° from the pre-guide position requests capture early. This limit detects departure from the short stationary test before reaching the 8° guide envelope. It cannot bound physical stopping distance.
-- Without that flag, losing the link ends guiding and requests a local hold. Someone could still be touching the arm. Reconnect using the same command with `--attach`, omitting `--return-on-loss`. Check the status and clearance, then request `return`. An existing policy cannot be changed on reconnect. The default guide interval is limited to 15 seconds.
+**By default Bragg attempts a checked return to rest and disables the drives.** It continues controlling the motors locally after the SSH client disappears. No reconnect is needed for a normal return. Stay clear and verify that the current session ended with `disabled` before starting another session. To check the result from the workstation, read the file for the mode you ran.
+
+```bash
+ssh bragg.lan 'cat ~/.local/state/b601-rs-utils/last-guide-simulation.json'
+ssh bragg.lan 'cat ~/.local/state/b601-rs-utils/last-guide-hardware.json'
+```
+
+- The **default** also accepts the explicit flag `--return-on-loss`. Authorizing the lift also authorizes the checked descent on disconnect. This mode assumes the operator keeps the whole work area clear. It has no sensor to verify human clearance. The guide interval lasts at most two seconds including the fade, bounding free motion to about one second for commissioning. An encoder change over 1° from the pre-guide position requests capture early. This limit detects departure from the short stationary test before reaching the 8° guide envelope. It cannot bound physical stopping distance.
+- Choose **`--hold-on-loss`** before lifting if someone could be touching the arm. It allows a 15 s guide interval. A disconnect ends guiding and requests a local hold. Older workstation clients that implicitly requested hold keep that behavior. Update the workstation checkout to get the new default.
 - Replies to single outstanding requests normally arrive at 10 Hz. EOF or an unanswered request for 0.5 s ends permission to guide. A lost connection before the final lift check cancels startup. After enable, an authorized lift completes locally. Return requires healthy feedback, a stable pose and an in-bounds rejoin. An already committed return continues without SSH. If the checks fail, the controller can remain holding or report a fault. Use independent support and the physical cutoff as needed.
 - The function of the heartbeat is to detect a missing operator client. It cannot detect operator absence, a stalled motor process, loss of power, or loss of CAN. The software controls have no safety rating. Never treat Ctrl-C, a broken connection, or terminal silence as a confirmed stop.
+
+### Recover a session that is still holding
+
+Use `--attach` only for a worker that is still active. The client reconnects to the controller on Bragg. The controller keeps its original policy. From the workstation use the same host and simulation or hardware mode as before.
+
+```bash
+python3 scripts/hand-guide.py --ssh-control bragg.lan --attach
+```
+
+For a physical session include `--hardware` as well. Enter `status`. When the arm is holding steady and the whole path is clear, enter `return`. If the worker is already returning, wait for the final result. Reconnecting never resumes guiding. After confirmed disable, start a fresh session without `--attach` to lift again. If the worker has exited, check the final result and actual drive state. A missing worker alone cannot confirm disable.
 
 The worker uses a same-user Linux abstract socket for reconnects and does not open a network port. It runs outside the SSH session's process group. The host must allow user processes to continue after logout. No permanent service is installed. After a session ends, check `~/.local/state/b601-rs-utils/last-guide-hardware.json` on Bragg for its result and completion timestamp. Simulations use `last-guide-simulation.json`. A prior result can still exist while a new session is running. Verify the timestamp and final drive state before approaching.
 

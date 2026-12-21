@@ -44,18 +44,20 @@ class GuideClientTests(unittest.TestCase):
         with os.fdopen(os.dup(input_fd)) as operator, patch.object(sys, "stdin", operator), \
                 patch.object(client.subprocess, "Popen", side_effect=local_worker), \
                 contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            result = client.run("bragg.lan", hardware=False, return_on_loss=False, attach=False)
+            result = client.run("bragg.lan", hardware=False, return_on_loss=True, attach=False)
             self.assertTrue(os.get_blocking(operator.fileno()))
         return result, output.getvalue(), errors.getvalue()
 
     def test_remote_command_is_fixed_and_default_is_offline(self):
-        args = client._ssh_command("sunil@bragg.lan", hardware=False, return_on_loss=False, attach=False)
+        args = client._ssh_command("sunil@bragg.lan", hardware=False, return_on_loss=True, attach=False)
         self.assertEqual(args[-2:], [
             "sunil@bragg.lan",
-            'cd "$HOME/git/b601-rs-utils" && exec .venv/bin/python -B scripts/hand-guide.py --ssh-worker',
+            'cd "$HOME/git/b601-rs-utils" && exec .venv/bin/python -B scripts/hand-guide.py --ssh-worker --return-on-loss',
         ])
         flags = client._ssh_command("bragg.lan", hardware=True, return_on_loss=True, attach=True)
-        self.assertTrue(flags[-1].endswith("--ssh-worker --hardware --return-on-loss --attach"))
+        self.assertTrue(flags[-1].endswith("--ssh-worker --hardware --attach"))
+        hold = client._ssh_command("bragg.lan", hardware=True, return_on_loss=False, attach=False)
+        self.assertTrue(hold[-1].endswith("--ssh-worker --hardware --hold-on-loss"))
         for invalid in ("-oProxyCommand=oops", "bragg.lan;test", "a b", "a\nb", "", None):
             with self.subTest(host=invalid), self.assertRaises(ValueError):
                 client._ssh_command(invalid, hardware=False, return_on_loss=False, attach=False)
@@ -137,4 +139,5 @@ expect(1)
             os.close(write_fd)
         self.assertEqual(result, 2)
         self.assertIn("SSH worker closed", errors)
+        self.assertIn("checked return", errors)
         self.assertIn("--attach", errors)

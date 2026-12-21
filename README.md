@@ -19,7 +19,7 @@ The hand and circle harnesses use simulated joints. The 3D preview disables geom
 
 ## Two gravity demos
 
-[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Physical guiding requires independent support and a supervisor at the cutoff. The SSH controller offers a hands-off trial with explicit permission to return on link loss. The physical arm completed [supervised hands-off trials through zero stiffness, capture and return](notes/gravity-trials-2026-12-21.md#ssh-guide-on-and-guide-off). Physical hand contact remains untested.
+[Webcam following](notes/hand-following.md) uses the latest measured arm angles to compute gravity torque while the position controller tracks the gesture target. [Hand guiding](notes/hand-guiding.md) lets a simulated push move the elbow with damping and zero position stiffness. Physical guiding requires independent support and a supervisor at the cutoff. SSH defaults to a hands-off trial with checked return to rest on link loss. Keep the path clear throughout. Use `--hold-on-loss` when automatic return would be unsafe. The physical arm completed [supervised hands-off trials through zero stiffness, capture and return](notes/gravity-trials-2026-12-21.md#ssh-guide-on-and-guide-off). Physical hand contact remains untested.
 
 ## Which commands can reach the arm?
 

@@ -22,10 +22,10 @@ def _ssh_command(host, *, hardware, return_on_loss, attach):
     remote = 'cd "$HOME/git/b601-rs-utils" && exec .venv/bin/python -B scripts/hand-guide.py --ssh-worker'
     if hardware:
         remote += " --hardware"
-    if return_on_loss:
-        remote += " --return-on-loss"
     if attach:
         remote += " --attach"
+    else:
+        remote += " --return-on-loss" if return_on_loss else " --hold-on-loss"
     return ["ssh", "-T", "-o", "BatchMode=yes", "--", host, remote]
 
 
@@ -161,6 +161,13 @@ def run(host, *, hardware, return_on_loss, attach):
             os.set_blocking(operator_fd, was_blocking)
     except (ValueError, OSError, KeyboardInterrupt) as exc:
         reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        if attach:
+            recovery = "Check the existing worker's status or its latest result on the robot host."
+        elif return_on_loss:
+            recovery = ("The worker will attempt a checked return if able. Verify the latest result on "
+                        "the robot host. Use --attach only if the worker is still active.")
+        else:
+            recovery = "Use --attach to check status, then request return once the path is clear."
         print(f"SSH hand-guide session ended ({reason}). The arm state is unconfirmed. "
-              "Keep clear and reconnect with --attach to check status.", file=sys.stderr, flush=True)
+              f"Keep clear. {recovery}", file=sys.stderr, flush=True)
         return 2

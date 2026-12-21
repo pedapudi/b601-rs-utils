@@ -164,8 +164,8 @@ def preflight(bus):
 def remote_session(link, hardware):
     trace = load_trace()
     link.message = ("Physical arm." if hardware else "Simulated arm.") + (
-        " Hands OFF. Keep clear for automatic return on link loss." if link.return_on_loss
-        else " Link loss requests hold. Reconnect to return.")
+        " Hands OFF. Lift authorizes automatic return on link loss. Keep the entire path clear."
+        if link.return_on_loss else " Link loss requests hold. Reattach to check status and request return.")
     while not link.lost:
         command = link.poll("idle", {})
         if command == "lift":
@@ -509,20 +509,26 @@ def main(argv=None):
     remote = parser.add_mutually_exclusive_group()
     remote.add_argument("--ssh-control", metavar="HOST", help="connect to a robot-local worker through SSH")
     remote.add_argument("--ssh-worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--return-on-loss", action="store_true",
-                        help="hands-off trial only, keep workspace clear for automatic return on disconnect")
-    parser.add_argument("--attach", action="store_true", help="reconnect after a dropped SSH session")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--return-on-loss", action="store_true", default=None,
+                        help="SSH default: hands off, keep clear for checked return on disconnect")
+    policy.add_argument("--hold-on-loss", dest="return_on_loss", action="store_false",
+                        help="capture and hold on disconnect until an operator requests return")
+    policy.add_argument("--attach", action="store_true",
+                        help="check status or request return from a disconnected worker, without resuming guiding")
     a = parser.parse_args(argv)
     if a.ssh_control is not None or a.ssh_worker:
-        if a.deadman or a.iface != "can0" or (a.attach and a.return_on_loss):
-            parser.error("SSH uses can0 and its own consent. Reconnect without changing the return policy.")
+        if a.deadman or a.iface != "can0":
+            parser.error("SSH uses can0 and its own consent.")
         if a.ssh_worker:
             from b601_guide_link import worker
-            return worker(a.hardware, a.return_on_loss, a.attach, lambda link: remote_session(link, a.hardware))
+            # Older clients omit the policy to request hold. Never make an old
+            # operator session authorize unexpected motion after a worker upgrade.
+            return worker(a.hardware, bool(a.return_on_loss), a.attach, lambda link: remote_session(link, a.hardware))
         from b601_guide_client import run
-        return run(a.ssh_control, hardware=a.hardware, return_on_loss=a.return_on_loss, attach=a.attach)
-    if a.attach or a.return_on_loss:
-        parser.error("--attach and --return-on-loss require --ssh-control HOST")
+        return run(a.ssh_control, hardware=a.hardware, return_on_loss=a.return_on_loss is not False, attach=a.attach)
+    if a.attach or a.return_on_loss is not None:
+        parser.error("disconnect policy and --attach require --ssh-control HOST")
     if not a.hardware:
         simulate()
         return 0

@@ -1,4 +1,6 @@
 """Offline SSH link, consent expiry, and complete measured guide sessions."""
+import contextlib
+import io
 import json
 import socket
 import sys
@@ -10,6 +12,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import b601_guide_link as protocol
 from test_hand_guide import Clock, FakeBus, guide
+
+
+class PolicyTest(unittest.TestCase):
+    def test_ssh_defaults_to_return_without_enabling_hardware(self):
+        for flags, physical, auto in (([], False, True), (["--hardware"], True, True),
+                                      (["--return-on-loss"], False, True), (["--hold-on-loss"], False, False)):
+            with self.subTest(flags=flags), patch("b601_guide_client.run") as client:
+                guide.main(["--ssh-control", "bragg.lan", *flags])
+                client.assert_called_once_with("bragg.lan", hardware=physical, return_on_loss=auto, attach=False)
+
+    def test_reconnect_cannot_change_policy(self):
+        for policy in ("--return-on-loss", "--hold-on-loss"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                guide.main(["--ssh-control", "bragg.lan", "--attach", policy])
+
+    def test_legacy_worker_request_retains_hold(self):
+        with patch.object(protocol, "worker") as worker:
+            guide.main(["--ssh-worker", "--hardware"])
+            self.assertEqual(worker.call_args.args[:3], (True, False, False))
 
 
 class ProtocolTest(unittest.TestCase):

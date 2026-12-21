@@ -1,6 +1,6 @@
 # Supervised gravity tests on Bragg, December 21, 2026
 
-The physical B601-RS held its unloaded stock gripper in free space while the controller computed gravity torque from measured joint angles. It then held the same target with half position stiffness and full damping for two seconds. The largest shift from the preceding full-stiffness mean during the transfer and restoration was 0.154° on J5. The test exercised a fixed target with no human contact. Free guiding, the camera-driven interface, capture after a push and the return from a displaced pose remain untested on hardware.
+The physical B601-RS held its unloaded stock gripper in free space while the controller computed gravity torque from measured joint angles. It then held the same target with half position stiffness and full damping for two seconds. The largest shift from the preceding full-stiffness mean during the transfer and restoration was 0.154° on J5. The test exercised a fixed target with no human contact. A later [SSH trial](#ssh-guide-on-and-guide-off) exercised a short zero-stiffness interval. The camera-driven interface, capture after a push and return after deliberate repositioning remain untested on hardware.
 
 ## Conditions and method
 
@@ -36,3 +36,21 @@ Values below are signed encoder errors in degrees relative to the unchanged targ
 Individual position codes are about 0.022° apart. Extra digits retain the averages for comparisons. J5 shifted by +0.146° between the first two means and remained +0.101° above its original mean after restoration. It receives no local holding bias. The recorded motor data cannot distinguish friction, cable load or other causes. J2–J4 shifted by at most 0.050° during the transfer. No independent instrument measured gripper position or contact force.
 
 The test harness and per-tick records were transient. This note preserves the measured summaries and trajectory definition. The [guide demo](hand-guiding.md) requires a local hold-to-guide control and independent support for physical operation. The operator account on Bragg could not read the built-in keyboard event device at test time. No device permissions were changed.
+
+## SSH guide on and guide off
+
+Revision [1c78819](https://github.com/pedapudi/b601-rs-utils/commit/1c7881907b762a46a1e686897b1c489d4b0e52ba) ran on the workstation and Bragg with the stock closed empty gripper. A supervisor at the physical cutoff kept the workspace clear throughout. The workstation sent each command through the [SSH client](hand-guiding.md#control-over-ssh) only after the corresponding state appeared. This trial used the hands-off return-on-loss policy.
+
+1. `lift` completed the checked 50 mm up and forward lift, then the controller confirmed a steady ready pose.
+2. `guide on` faded position stiffness to zero over one second while retaining motor damping, gravity torque from measured angles and bounded support bias.
+3. The workstation requested `guide off` after observing the guiding state. The worker recorded 45 zero-stiffness control ticks, approximately 0.45 s at 100 Hz. The peak recorded encoder change from just before the fade was 0.2417° during the guide interval. The largest visible shift was J5. The state transition samples below are individual frames, not hold averages.
+4. `guide off` captured the measured pose and restored stiffness. The operator client then explicitly requested `return` after the stationary hold. Bragg checked the rejoin, descended, faded gains, verified folded stability and confirmed J1–J6 disabled. J7 received no motion command. The worker and a separate read-only query both found zero filtered current on all seven motors. The interface reported no errors or drops.
+
+| State | J1 ° | J2 ° | J3 ° | J4 ° | J5 ° | J6 ° |
+|---|---:|---:|---:|---:|---:|---:|
+| Ready | 0.5493 | 33.3116 | 14.0190 | 18.9850 | 0.1978 | 0.0439 |
+| Guiding | 0.5713 | 33.3116 | 14.0410 | 19.0069 | 0.4175 | 0.0439 |
+| Capturing | 0.5713 | 33.2896 | 14.0410 | 19.0069 | 0.4395 | 0.0439 |
+| Holding | 0.5713 | 33.2896 | 14.0190 | 19.0069 | 0.4614 | 0.0439 |
+
+**Disconnect tests used an actual SSH connection to Bragg and a simulated arm.** Ending the operator session while guiding with `--return-on-loss` caused Bragg to capture locally, check the path, return and confirm simulated disable. With the default policy a second disconnected session held its captured position. A new client reattached with `--attach` and requested return successfully. A separate protocol test checked a silent heartbeat timeout. The physical session stayed connected. These results do not qualify automatic return around people, hand contact, loaded tools or the arm's response to a power or CAN failure.

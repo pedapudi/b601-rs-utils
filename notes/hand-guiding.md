@@ -2,7 +2,7 @@
 
 Run `python3 scripts/hand-guide.py` for an offline push-and-release demonstration. It applies a 1 N·m push to the gravity-loaded elbow for half a second, then releases it. In the idealized plant the joint slows and stays near its new position. The model uses illustrative diagonal inertias and matching calibrated gravity on the plant and controller sides. It demonstrates the control law, without predicting contact forces, stiction or drift on a real arm.
 
-The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero. It never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. Only the short 5 cm forward / 5 cm up stock lift and descent have prior hardware evidence. The physical arm completed a [hands-off test at full and half position stiffness](gravity-trials-2026-12-21.md). Free guiding, capture and the local return segment have only offline coverage.
+The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero. It never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. The stock arm completed a [short hands-off test through zero stiffness, capture and return](gravity-trials-2026-12-21.md#ssh-guide-on-and-guide-off). No one pushed or repositioned the physical arm.
 
 ## Holding torque and drift
 
@@ -27,11 +27,11 @@ In the coupled model, removing the spring without transferring support initially
 | Sticking friction, 1 N·m elbow push for 0.5 s | J3 moved 2.43° by capture. Returned and disabled. |
 | Default soft friction, no push | J4 drifted 0.47° by capture. After descent and gain fade, wrist roll drifted to +3.03° at zero gain. The controller reported a tracking fault and left disable unconfirmed. |
 
-The [friction solver documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#noslip-friction-slip-suppression) explains slow slip under soft constraints and the optional NoSlip pass. Both cases retain the same controller checks. The default model's release fault is still a failure to complete the procedure. A passing fault-handling test means the software detected it. **The new mode has no physical hand-guiding validation.** Before human contact, verify free drift, capture, release, independent support and stopping on the actual setup with no one in the workspace.
+The [friction solver documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#noslip-friction-slip-suppression) explains slow slip under soft constraints and the optional NoSlip pass. Both cases retain the same controller checks. The default model's release fault is still a failure to complete the procedure. A passing fault-handling test means the software detected it. **Hand contact and loss of connectivity during a physical lift remain untested.** Before human contact, verify free drift, capture, release, independent support and stopping on the actual setup with no one in the workspace.
 
 ## Control over SSH
 
-From the workstation checkout, try the coupled command sequence over a real SSH connection with the lightweight simulated arm first. Bragg needs the checkout in `~/git/b601-rs-utils`, its Python environment and working noninteractive SSH authentication.
+From the workstation checkout, try the command sequence over a real SSH connection with the lightweight simulated arm first. Bragg needs the checkout in `~/git/b601-rs-utils`, its Python environment and working noninteractive SSH authentication.
 
 ```bash
 python3 scripts/hand-guide.py --ssh-control bragg.lan --return-on-loss

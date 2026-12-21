@@ -8,7 +8,7 @@ The camera supplies pose targets. The CLI, browser previews and recovery loop ca
 
 Physical feed-forward needs a complete, finite batch at most 100 ms old, measured from the start of the request. This additional check catches a stalled controller between batches. Each CAN batch still has a 10 ms exchange deadline. A rejected batch stops the stream and requires operator intervention. The stock model assumes the original unloaded gripper. Tool or payload changes require an updated mass model and independent verification.
 
-Gesture following retains position stiffness. See [hand guiding](hand-guiding.md) for the separate push-and-release experiment. Both changes have been checked in simulation only.
+Gesture following retains position stiffness. See [hand guiding](hand-guiding.md) for the separate push-and-release experiment. The measured-angle control loop has completed a physical lift, hold and return on Bragg. The full camera-driven demo with these changes has only simulation coverage.
 
 ## Setup
 

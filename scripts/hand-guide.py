@@ -24,22 +24,43 @@ GUIDE_SECONDS = 15
 RAMP_TICKS = round(RATE)
 REJOIN_TICKS = round(3 * RATE)
 QUIET_TICKS = round(RATE)
+GUIDE_SPEED = 0.5  # rad/s, instantaneous limit for guiding and stationary checks
+QUIET_SPEED = 0.08  # rad/s, corroborated by both displacement and mean velocity
 
 
 class Stationary:
-    """Require a full window of small encoder excursions and low reported speeds."""
+    """Check one second of encoder motion against noisy drive speed reports."""
     def __init__(self):
-        self.positions = deque(maxlen=QUIET_TICKS)
+        self.positions = deque(maxlen=QUIET_TICKS + 1)
+        self.velocities = deque(maxlen=QUIET_TICKS + 1)
+        self.times = deque(maxlen=QUIET_TICKS + 1)
 
-    def update(self, q, velocities, permitted=True):
-        # Wrist feedback can indicate 0.055 rad/s at rest. Independently watch the encoders.
-        if not permitted or any(abs(v) > 0.08 for v in velocities):
+    def update(self, q, velocities, permitted=True, *, sampled_at):
+        if (not permitted or len(q) != 6 or len(velocities) != 6
+                or not all(math.isfinite(x) for x in (*q, *velocities, sampled_at))
+                or max(map(abs, velocities)) > GUIDE_SPEED):
             self.positions.clear()
+            self.velocities.clear()
+            self.times.clear()
             return False
-        self.positions.append(q)
-        if len(self.positions) < QUIET_TICKS:
+        if self.times:
+            dt = sampled_at - self.times[-1]
+            # Two rounded angles can differ by one additional encoder increment.
+            if not 0 < dt <= 4 * DT or any(
+                    abs(a - b) > QUIET_SPEED * dt + limit["p"] / 32767
+                    for a, b, limit in zip(q, self.positions[-1], LIM)):
+                self.positions.clear()
+                self.velocities.clear()
+                self.times.clear()
+        self.positions.append(tuple(q))
+        self.velocities.append(tuple(velocities))
+        self.times.append(sampled_at)
+        if len(self.times) <= QUIET_TICKS or self.times[-1] - self.times[0] < 1 - DT:
             return False
-        return all(max(axis) - min(axis) < math.radians(0.25) for axis in zip(*self.positions))
+        # Individual type 2 speeds can exceed 0.2 rad/s even with disabled drives.
+        # Reject sustained velocity as well as slow drift across the whole window.
+        return (all(max(axis) - min(axis) < math.radians(0.25) for axis in zip(*self.positions))
+                and all(abs(math.fsum(axis)) <= QUIET_SPEED * len(axis) for axis in zip(*self.velocities)))
 
 
 def announce(terminal, message):
@@ -71,7 +92,7 @@ def guidance_bounds(q, velocity, ready):
     """Small local demonstration envelope, with clearance above the folded links."""
     if any(not math.isfinite(v) for v in [*q, *velocity]):
         raise FeedbackFault("non-finite guide feedback")
-    if max(map(abs, velocity)) > 0.5:
+    if max(map(abs, velocity)) > GUIDE_SPEED:
         return "speed exceeded 0.5 rad/s"
     for i, (angle, center, (lo, hi)) in enumerate(zip(q, ready, kin.LIMITS)):
         if abs(angle - center) > math.radians(8) or not lo + 0.05 < angle < hi - 0.05:
@@ -209,7 +230,7 @@ def run_hardware(bus, button, key, terminal, trace):
             break
         tick(q, 1, 1, ff)
         if phase == "hold":
-            quiet = stationary.update(pose(), speeds())
+            quiet = stationary.update(pose(), speeds(), sampled_at=sampled)
     if quiet:
         # Learn only during the unloaded ready hold, before inviting contact.
         bias = support_bias(ready, stationary.positions, trace.KP)
@@ -245,7 +266,7 @@ def run_hardware(bus, button, key, terminal, trace):
     while True:
         spring = min(1, spring + DT)
         tick(capture, spring, 1, 1, transfer)
-        quiet = stationary.update(pose(), speeds(), not consent())
+        quiet = stationary.update(pose(), speeds(), not consent(), sampled_at=sampled)
         line = return_line(terminal)
         if line is not None:
             if line == b"RETURN" and quiet and spring == 1:
@@ -274,7 +295,7 @@ def run_hardware(bus, button, key, terminal, trace):
     stationary = Stationary()
     for _ in range(3 * QUIET_TICKS):
         tick(rest, 0, 0, 0)
-        if stationary.update(pose(), speeds(), max(map(abs, pose())) <= REST_LIMIT):
+        if stationary.update(pose(), speeds(), max(map(abs, pose())) <= REST_LIMIT, sampled_at=sampled):
             break
     else:
         raise FeedbackFault("stationary folded rest not confirmed before disable")

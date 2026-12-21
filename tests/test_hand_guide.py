@@ -148,11 +148,31 @@ class HandGuideTest(unittest.TestCase):
         self.assertEqual(bus.commands, [])
 
     def test_motion_prevents_stationary_confirmation(self):
+        for step, speed in ((0.0001, 0.055), (0, 0.1)):
+            window = guide.Stationary()
+            for k in range(guide.QUIET_TICKS * 2):
+                self.assertFalse(window.update([k * step] * 6, [speed] * 6, sampled_at=k * guide.DT))
+
+    def test_stationary_rejects_motion_despite_noisy_velocities(self):
         window = guide.Stationary()
-        for k in range(guide.QUIET_TICKS * 2):
-            self.assertFalse(window.update([k * 0.0001] * 6, [0.055] * 6))
-        for _ in range(guide.QUIET_TICKS):
-            self.assertFalse(window.update([0] * 6, [0.1] * 6))
+        count = guide.LIM[0]["p"] / 32767
+        for k in range(guide.QUIET_TICKS + 1):
+            # Zero-mean speed noise and one-count jitter at folded rest.
+            quiet = window.update([count * (k % 2)] * 6, [(-1)**k * 0.27] * 6,
+                                  sampled_at=k * guide.DT)
+            self.assertEqual(quiet, k == guide.QUIET_TICKS)
+        # Rapid step smaller than the total span limit still interrupts the window.
+        self.assertFalse(window.update([0.002] * 6, [0] * 6, sampled_at=1.01))
+        self.assertEqual(len(window.positions), 1)
+
+    def test_stationary_resets_on_missing_consent_bad_time_and_bad_feedback(self):
+        for t, speed, permitted in ((1.02, 0.51, True), (1.1, 0, True), (0.99, 0, True),
+                                    (1.02, 0, False), (1.02, math.nan, True)):
+            window = guide.Stationary()
+            for k in range(guide.QUIET_TICKS + 1):
+                window.update([0]*6, [0]*6, sampled_at=k * guide.DT)
+            self.assertFalse(window.update([0]*6, [speed]*6, permitted, sampled_at=t))
+            self.assertLessEqual(len(window.positions), 1)
 
     def test_nonblocking_terminal_requires_complete_fresh_line(self):
         master, slave = pty.openpty()

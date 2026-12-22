@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Commission stock J7 with a captive marker and the arm disabled at folded rest.
+
+Default is an offline simulation. --inspect only reads parameters. Motion
+requires an attended cutoff, a supported marker, hands outside the jaws,
+an active drive timeout and explicitly calibrated inputs. --adaptive detects
+a sustained rise over an empty close together with a shaft stall. This is
+evidence of an obstruction, which could also be a jam.
+Stage J7 at its release angle with the setup de-energized. Measure the angle
+where the jaws clear the fixture and the lowest permissible angle before
+crushing it. Measure allowable shaft torque using a compliant test fixture
+and an independent load gauge. Neither marker diameter nor MIT status
+establishes jaw normal force. --yield-rad is the servo displacement at which
+the motor torque command saturates. Calibrate compliance and speed on the
+fixture. Increasing J7 opens the stock fingers.
+
+For retention testing, support the captive marker with a catch that permits
+a small observable axial displacement. Mark the contact height on the
+44 mm taper (13 mm lower, 12 mm upper). Each height has a different jaw
+aperture. Avoid the cap, tip and taper transitions. Apply a known axial test load by
+fixture during the timed hold and compare external witness marks against
+the fingers before and after. Keep hands out throughout. Record load and
+displacement independently. Motor feedback cannot verify retention or slip.
+An interruption attempts J7 disable. A missing reset reply leaves its state
+unknown. A zero drive timeout can leave torque applied after host loss.
+This program never writes drive parameters. Verify actual timeout behavior
+with independent support before relying on it. Keep power cutoff in reach.
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+import uuid
+from contextlib import ExitStack
+from dataclasses import dataclass
+
+from b601_can import (
+    CAN_EFF_FLAG,
+    DT,
+    FRAME,
+    HOST,
+    LIM,
+    Abort,
+    Bus,
+    FeedbackFault,
+    begin,
+    collect,
+    read_parameter,
+    s16,
+)
+from b601_contact import SETTINGS, Contact, empty_peak, load_empty
+
+J7 = 7
+LIMIT = LIM[J7 - 1]
+POS_LSB = LIMIT["p"] / 32767
+TAU_LSB = LIMIT["t"] / 32767
+# Commissioning ceilings: reserve this utility for the lowest 1% of the shaft command
+# range, and no more than ~3 mm/s nominal aperture change (2 × 7.353 mm/rad).
+# Neither bound is a personnel or marker force rating.
+LOW_EFFORT = 0.01 * LIMIT["t"]
+SLOW_SPEED = 0.2
+SETTLE_S = 1.0
+MAX_RUN_S = 120  # finite attended commissioning cycle, including return
+FEEDBACK_DEADLINE = 4 * DT  # bound on feedback age, including scheduler jitter
+TIMEOUT_TICK_MS = 0.05  # J7 CAN_TIMEOUT units, 20,000 counts per second
+
+
+@dataclass
+class Settings:
+    close: float
+    opened: float
+    effort: float
+    yield_rad: float
+    speed: float
+    trip_speed: float
+    trip_effort: float
+    release_tol: float
+    hold: float
+    contact_min: float | None
+    contact_max: float | None
+
+    @property
+    def travel_s(self):
+        return (self.opened - self.close) / self.speed
+
+    def validate(self, *, search=False):
+        if not all(math.isfinite(getattr(self, field)) for field in (*SETTINGS, "hold")):
+            raise ValueError("all settings must be finite")
+        if not 0 < self.close < self.opened <= 4.5 or self.opened - self.close <= 2 * self.release_tol:
+            raise ValueError("use distinct calibrated angles inside stock travel (0, 4.5] rad")
+        if not POS_LSB <= self.release_tol or self.opened + self.release_tol > 4.5:
+            raise ValueError("release tolerance must fit the calibrated free aperture and stock travel")
+        if search:
+            if self.opened - self.close <= 2 * self.yield_rad + self.release_tol:
+                raise ValueError("need free motion and a stop margin inside the search travel")
+        elif (self.contact_min is None or self.contact_max is None or
+              not self.close < self.contact_min < self.contact_max < self.opened - self.release_tol):
+            raise ValueError("contact interval must exclude both travel stops and the free aperture")
+        if self.effort > LOW_EFFORT or self.speed > SLOW_SPEED:
+            raise ValueError(f"commissioning ceilings are {LOW_EFFORT:g} N m and {SLOW_SPEED:g} rad/s")
+        if not TAU_LSB <= self.effort < self.trip_effort <= LIMIT["t"]:
+            raise ValueError("require representable torque cap < measured torque trip <= J7 range")
+        if not POS_LSB < self.yield_rad <= self.opened - self.close:
+            raise ValueError("yield displacement must exceed one position code and fit travel")
+        if not 0 < self.speed < self.trip_speed <= LIMIT["v"] or not 0 < self.hold <= 30:
+            raise ValueError("require 0 < speed < measured speed trip and a hold of at most 30 seconds")
+        if 2 * self.travel_s + self.hold + 3 * SETTLE_S > MAX_RUN_S:
+            raise ValueError("calibrated stroke and speed exceed the attended cycle timeout")
+
+
+class J7Drive:
+    def __init__(self, sock):
+        self.sock = sock
+        self.possibly_enabled = False
+
+    def read(self, motor, index, kind):
+        return read_parameter(self.sock, motor, index, kind, tries=1, exclusive=True)
+
+    def exchange(self, cid, data):
+        if cid & 255 != J7:
+            raise ValueError("writes restricted to J7")
+        deadline = begin(self.sock, DT, exclusive=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FeedbackFault("CAN deadline expired before J7 transmission")
+        self.sock.settimeout(remaining)
+        self.sock.send(FRAME.pack(CAN_EFF_FLAG | cid, 8, data))
+        reply = collect(self.sock, 2, [J7], deadline, exclusive=True).get(J7)
+        if reply is None:
+            raise FeedbackFault("no fresh J7 status")
+        return Bus.decode(J7, *reply)
+
+    def effort(self, torque):
+        if not math.isfinite(torque) or abs(torque) > LOW_EFFORT:
+            raise FeedbackFault("invalid or excessive J7 command")
+        # With both gains zero, only the bounded torque field acts.
+        code = 32767 + math.trunc(torque / TAU_LSB)  # round toward zero at the cap
+        return self.exchange((1 << 24) | (code << 8) | J7,
+                             struct.pack(">HHHH", s16(0, LIMIT["p"]), s16(0, LIMIT["v"]), 0, 0))
+
+    def enable(self):
+        self.possibly_enabled = True
+        return self.exchange((3 << 24) | (HOST << 8) | J7, bytes(8))
+
+    def disable(self):
+        cid = (4 << 24) | (HOST << 8) | J7
+        try:
+            st = self.exchange(cid, bytes(8))
+        except (Abort, OSError) as exc:
+            # A delayed status could block exchange before it sends the stop.
+            # Send a best-effort reset without trusting an ambiguous reply.
+            self.sock.settimeout(DT)
+            self.sock.send(FRAME.pack(CAN_EFF_FLAG | cid, 8, bytes(8)))
+            raise FeedbackFault(f"J7 disable unconfirmed after communication fault: {exc}") from exc
+        if not isinstance(st, dict) or type(st.get("mode")) is not int or st["mode"] != 0:
+            raise FeedbackFault("J7 disable did not report reset mode")
+        self.possibly_enabled = False
+        return st
+
+
+def check(st, mode, a):
+    if not all(math.isfinite(st[k]) for k in ("pos", "tau", "temp")):
+        raise FeedbackFault("invalid J7 feedback")
+    if st["mode"] != mode or st["temp"] > 70 or abs(st["tau"]) > a.trip_effort:
+        raise FeedbackFault(f"J7 mode, temperature or measured torque tripped: {st}")
+    if not a.close - POS_LSB <= st["pos"] <= a.opened + a.release_tol:
+        raise FeedbackFault(f"J7 left the calibrated travel envelope: {st['pos']:.4f} rad")
+
+
+def inspect_gripper(drive):
+    """Sequential type 17 reads only. A zero-current motor can still be enabled."""
+    return {
+        "arm_rad": [drive.read(m, 0x7019, "f32") for m in range(1, 7)],
+        "current_A": [drive.read(m, 0x701A, "f32") for m in range(1, 8)],
+        "J7_rad": drive.read(J7, 0x7019, "f32"),
+        "J7_run_mode": drive.read(J7, 0x7005, "u8"),
+        "J7_limit_Nm": drive.read(J7, 0x700B, "f32"),
+        "J7_timeout_ms": drive.read(J7, 0x7028, "u32") * TIMEOUT_TICK_MS,
+        "drive_enable": "unknown",
+    }
+
+
+def preflight(drive, a, max_loss_ms):
+    state = inspect_gripper(drive)
+    for m in range(1, 7):
+        if not abs(state["arm_rad"][m-1]) <= math.radians(4) or state["current_A"][m-1] != 0:
+            raise Abort(f"J{m} folded pose/zero-current check failed")
+    if state["J7_run_mode"] != 0 or state["current_A"][-1] != 0:
+        raise Abort("J7 must be in MIT mode with zero filtered current")
+    if not a.effort <= state["J7_limit_Nm"] <= LIMIT["t"]:
+        raise Abort("J7 torque limit is incompatible with this cycle")
+    # Torque-only mode has no position spring to stop a closing jaw if the host
+    # dies. Require a drive timeout inside the fixture's verified loss budget.
+    if not state["J7_timeout_ms"]:
+        raise Abort("J7 CAN timeout is disabled, torque-only gripping blocked")
+    if not (math.isfinite(max_loss_ms) and DT * 1000 < state["J7_timeout_ms"] <= max_loss_ms):
+        raise Abort("J7 timeout must exceed the command period and fit the verified loss budget")
+    if not abs(state["J7_rad"] - a.opened) <= a.release_tol:
+        raise Abort("stage the supported fixture with J7 at its calibrated release angle")
+    return min(FEEDBACK_DEADLINE, state["J7_timeout_ms"] / 1000)
+
+
+def cycle(drive, a, clock, notice=lambda phase: None, *, deadline=FEEDBACK_DEADLINE, record=None,
+          contact=None, empty=False):
+    if contact and empty:
+        raise ValueError("choose empty calibration or contact search")
+    a.validate(search=empty or contact is not None)
+    st = drive.effort(0)
+    check(st, 0, a)
+    if abs(st["pos"] - a.opened) > a.release_tol:
+        raise Abort("J7 reset-mode position disagrees with staged release angle")
+    try:
+        st = drive.enable()
+        check(st, 2, a)
+        if abs(st["pos"] - a.opened) > a.release_tol:
+            raise FeedbackFault("J7 moved during enable")
+        start = prev = clock.monotonic()
+        last_pos = st["pos"]
+        torque = peak = 0.0
+        hold_feedback = []
+        stages = (("close", a.travel_s), ("hold", a.hold), ("release", a.travel_s),
+                  ("settle", SETTLE_S), ("fade", SETTLE_S))
+        for phase, duration in stages:
+            if phase == "hold" and empty:
+                continue
+            # Check the last close reply before indicating a dwell to the operator.
+            if phase == "hold":
+                if contact:
+                    if contact.angle is None:
+                        raise FeedbackFault("no confirmed contact before end of search")
+                elif not a.contact_min <= st["pos"] <= a.contact_max:
+                    raise FeedbackFault("J7 outside the measured marker contact interval")
+            notice(phase)
+            phase_start = clock.monotonic()
+            phase_origin = st["pos"]
+            fraction = 0
+            while fraction < 1:
+                clock.sleep(max(0, DT - (clock.monotonic() - prev)))
+                now = clock.monotonic()
+                dt = now - prev
+                if not 0 < dt < deadline or now - start > MAX_RUN_S:
+                    raise FeedbackFault("missed J7 feedback/control deadline")
+                fraction = min(1, (now - phase_start) / duration)
+                frozen = contact and contact.target is not None and phase in ("close", "hold")
+                if frozen:
+                    target = contact.target
+                elif phase == "close":
+                    target = a.opened - fraction * (a.opened - a.close)
+                elif phase == "hold":
+                    target = a.close
+                elif phase == "release":
+                    target = phase_origin + fraction * (a.opened - phase_origin)
+                else:
+                    target = a.opened
+                desired = a.effort * max(-1, min(1, (target - last_pos) / a.yield_rad))
+                if frozen:
+                    desired = contact.torque
+                if phase == "fade":
+                    desired *= 1 - fraction
+                # Limit buildup to full command over at least half a second.
+                step = 2 * a.effort * dt
+                torque += max(-step, min(step, desired - torque))
+                pushing_closed_stop = last_pos <= a.close and torque < 0
+                pushing_open_stop = last_pos >= a.opened and torque > 0
+                if pushing_closed_stop or pushing_open_stop:
+                    torque = 0.0
+                if phase == "fade" and fraction == 1:
+                    torque = 0.0
+                st = drive.effort(torque)
+                if record is not None:
+                    record.append((now, phase, target, torque, st["pos"], st["tau"], st["mode"],
+                                   st["temp"], clock.monotonic()))
+                check(st, 2, a)
+                # Encoder differences include at most one code of quantization error.
+                if abs(st["pos"] - last_pos) > a.trip_speed * dt + POS_LSB:
+                    raise FeedbackFault("measured J7 speed exceeded the trip threshold")
+                if phase == "close" and empty and (abs(torque) >= a.effort or abs(st["tau"]) >= a.effort):
+                    raise FeedbackFault("empty close saturated, check friction or obstruction")
+                if phase == "close" and contact and contact.close(now, target, torque, st["pos"], st["tau"]):
+                    fraction = 1
+                if phase == "hold":
+                    if contact:
+                        contact.hold(st["pos"], st["tau"])
+                    elif not a.contact_min <= st["pos"] <= a.contact_max:
+                        raise FeedbackFault("J7 outside the measured marker contact interval")
+                    hold_feedback.append((st["pos"], st["tau"]))
+                if phase in ("settle", "fade") and fraction == 1 and abs(st["pos"] - a.opened) > a.release_tol:
+                    raise FeedbackFault("release angle not reached, check captive fixture")
+                peak = max(peak, abs(st["tau"]))
+                last_pos, prev = st["pos"], now
+    finally:
+        if drive.possibly_enabled:
+            disable_start = clock.monotonic()
+            reset = drive.disable()
+            disable_reply = clock.monotonic()
+        else:
+            reset = None
+    # Reaching this point excludes fault cleanup, even when its disable succeeded.
+    if (not isinstance(reset, dict) or type(reset.get("mode")) is not int
+            or any(type(reset.get(k)) not in (int, float) for k in ("pos", "tau", "temp"))):
+        raise FeedbackFault("missing or malformed J7 reset status")
+    check(reset, 0, a)
+    if abs(reset["pos"] - a.opened) > a.release_tol:
+        raise FeedbackFault("J7 reset position outside release tolerance")
+    if record is not None:
+        record.append((disable_start, "disabled", a.opened, 0.0, reset["pos"], reset["tau"],
+                       reset["mode"], reset["temp"], disable_reply))
+    return hold_feedback, peak
+
+
+class SimDrive:
+    """Illustrative viscous shaft, dry friction and unilateral jaw contact."""
+    def __init__(self, a, breakaway=0.0):
+        if not math.isfinite(breakaway) or breakaway < 0:
+            raise ValueError("simulated breakaway must be finite and non-negative")
+        self.breakaway = breakaway
+        self.pos = a.opened
+        self.contact = ((a.contact_min + a.contact_max) / 2 if a.contact_min is not None
+                        else a.close)
+        self.possibly_enabled = False
+
+    def effort(self, torque):
+        net = math.copysign(max(0.0, abs(torque) - self.breakaway), torque)
+        self.pos = max(self.contact, self.pos + DT * net / 0.12)
+        return {"pos": self.pos, "tau": torque, "temp": 20, "mode": 2 if self.possibly_enabled else 0}
+
+    def enable(self):
+        self.possibly_enabled = True
+        return self.effort(0)
+
+    def disable(self):
+        self.possibly_enabled = False
+        return self.effort(0.0)
+
+
+class SimClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+def interrupted(signum, _frame):
+    raise Abort(f"operator process received signal {signum}")
+
+
+def run_cycle(drive, a, clock, *, hardware, record_path, max_loss_ms=None, contact=None, empty=False):
+    """Keep terminal and disk writes out of the feedback path."""
+    with ExitStack() as stack:
+        def notice(phase):
+            pass
+        deadline = FEEDBACK_DEADLINE
+        if record_path:
+            run_id = str(uuid.uuid4())
+            print(f"run_id={run_id}", flush=True)
+        if hardware:
+            setup = "empty fixture, jaws clear" if empty else "captive marker supported"
+            print(f"Confirm drives independently disabled, arm folded, {setup}, "
+                  "calibrated limits and tested timeout, hands clear, cutoff attended.")
+            action = "empty close" if empty else "close, timed hold"
+            if input(f"Type GRIP J7 for one {action}, release and disable: ") != "GRIP J7":
+                raise Abort("cancelled")
+            tty = os.open(os.ttyname(sys.stdin.fileno()), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+            stack.callback(os.close, tty)
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                stack.callback(signal.signal, sig, signal.signal(sig, interrupted))
+
+            def notice(phase):
+                try:
+                    os.write(tty, f"J7 {phase}\n".encode())
+                except BlockingIOError:
+                    pass
+
+            deadline = preflight(drive, a, max_loss_ms)
+        writer = None
+        if record_path:
+            writer = csv.writer(stack.enter_context(open(record_path, "x", newline="")))
+        samples = []
+        try:
+            result = cycle(drive, a, clock, notice, deadline=deadline, record=samples if writer or empty else None,
+                           contact=contact, empty=empty)
+            if empty:
+                print(f"Empty approach peak closing effort {empty_peak(samples, a):.5f} N m")
+            return result
+        finally:
+            if writer is not None:
+                extra = []
+                if empty:
+                    extra = ["grip_mode", *("setup_" + key for key in SETTINGS)]
+                if contact:
+                    extra = ["grip_mode", "free_peak_Nm", "torque_margin_Nm", "hold_drift_rad", "contact_rad"]
+                writer.writerow(["source", "monotonic_s", "phase", "target_rad", "requested_Nm",
+                                 "measured_rad", "reported_Nm", "drive_mode", "temperature_C",
+                                 "reply_monotonic_s", "run_id", *extra])
+                source = "hardware" if hardware else "simulation"
+                final_close = max((i for i, row in enumerate(samples) if row[1] == "close"), default=-1)
+                for i, row in enumerate(samples):
+                    values = []
+                    if empty:
+                        values = ["empty", *(getattr(a, key) for key in SETTINGS)]
+                    if contact:
+                        values = ["adaptive", contact.free_peak, contact.margin, contact.drift,
+                                  contact.angle if i >= final_close else None]
+                    writer.writerow((source, *row, run_id, *values))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hardware", action="store_true")
+    mode.add_argument("--inspect", action="store_true", help="read-only parameter snapshot, no enable")
+    mode.add_argument("--sim-breakaway", type=float, help="offline dry friction in N m")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--empty-close", action="store_true", help="record unobstructed approach and release")
+    action.add_argument("--adaptive", action="store_true", help="seek load and shaft stall without a marker angle")
+    parser.add_argument("--empty-record", action="append", default=[], help="matching empty CSV, repeat for each run")
+    parser.add_argument("--torque-margin", type=float, help="measured excess above free closing effort, N m")
+    parser.add_argument("--hold-drift", type=float, help="allowed hold displacement from detected position, rad")
+    parser.add_argument("--sim-contact", type=float, help="simulated obstacle position, rad, 0 for missing")
+    parser.add_argument("--max-loss-ms", type=float, help="verified maximum time to reset after host loss")
+    parser.add_argument("--record", help="new cycle CSV, written after attempted disable")
+    parser.add_argument("--iface", default="can0")
+    for dest, desc in (("close", "minimum permissible J7 angle in rad"),
+                       ("opened", "calibrated release angle in rad"),
+                       ("effort", "calibrated motor torque command cap in N m"),
+                       ("yield-rad", "angular deflection at torque saturation"),
+                       ("speed", "reference travel speed in rad/s"),
+                       ("trip-speed", "measured shaft speed trip in rad/s"),
+                       ("trip-effort", "measured motor torque trip in N m"),
+                       ("release-tol", "calibrated free-aperture tolerance around opened, in rad"),
+                       ("contact-min", "lowest acceptable shaft angle at the marked grip height, in rad"),
+                       ("contact-max", "highest acceptable shaft angle at the marked grip height, in rad")):
+        parser.add_argument("--" + dest, type=float, help=desc)
+    parser.add_argument("--hold", type=float, default=5, help="timed hold in seconds (maximum 30)")
+    args = parser.parse_args(argv)
+    search = args.adaptive or args.empty_close
+    if args.inspect and (args.record or search):
+        parser.error("inspection prints JSON only")
+    if not args.adaptive and (args.empty_record or args.torque_margin is not None
+                              or args.hold_drift is not None or args.sim_contact is not None):
+        parser.error("contact search options require --adaptive")
+    if args.sim_contact is not None and (args.hardware or not 0 <= args.sim_contact <= 4.5):
+        parser.error("--sim-contact requires offline mode and a position from 0 to 4.5 rad")
+    if search and (args.contact_min is not None or args.contact_max is not None):
+        parser.error("empty and adaptive runs do not take expected contact angles")
+    if args.empty_close and not args.record:
+        parser.error("--empty-close requires --record")
+    if args.hardware and args.adaptive and (args.torque_margin is None or args.hold_drift is None
+                                           or len(args.empty_record) < 2):
+        parser.error("adaptive hardware needs repeated empty records, --torque-margin and --hold-drift")
+    if args.hardware and (args.max_loss_ms is None or not math.isfinite(args.max_loss_ms)
+                          or args.max_loss_ms <= DT * 1000):
+        parser.error("hardware needs a verified --max-loss-ms above the command period")
+    names = ("close", "opened", "effort", "yield_rad", "speed", "trip_speed", "trip_effort",
+             "release_tol", "contact_min", "contact_max")
+    sim_values = (0.6, 1.0, 0.04, 0.02, 0.08, 0.5, 0.08, 0.005, 0.79, 0.81)
+    if args.hardware and any(getattr(args, name) is None for name in (SETTINGS if search else names)):
+        parser.error("hardware needs all calibrated angles, effort, compliance and speed settings")
+    values = {name: getattr(args, name) if getattr(args, name) is not None else default
+              for name, default in zip(names, sim_values)}
+    if search:
+        values["contact_min"] = values["contact_max"] = None
+    a = Settings(**values, hold=args.hold)
+    try:
+        a.validate(search=search)
+        contact = None
+        if args.adaptive:
+            if args.empty_record:
+                free_peak = load_empty(args.empty_record, a, "hardware" if args.hardware else "simulation")
+            else:
+                # This branch is unreachable for hardware. Use the same plant
+                # without an obstacle and measure a complete empty stroke.
+                free = []
+                cycle(SimDrive(a, args.sim_breakaway or 0), a, SimClock(), empty=True, record=free)
+                free_peak = empty_peak(free, a)
+            margin = args.torque_margin if args.torque_margin is not None else 0.002
+            drift = args.hold_drift if args.hold_drift is not None else a.yield_rad / 4
+            contact = Contact(a, free_peak, margin, drift)
+        if args.hardware or args.inspect:
+            if args.hardware and not sys.stdin.isatty():
+                raise Abort("use an attended terminal")
+            with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as sock:
+                sock.bind((args.iface,))
+                drive = J7Drive(sock)
+                if args.inspect:
+                    print(json.dumps(inspect_gripper(drive), allow_nan=False))
+                    return 0
+                preflight(drive, a, args.max_loss_ms)
+                feedback, peak = run_cycle(drive, a, time, hardware=True, record_path=args.record,
+                                           max_loss_ms=args.max_loss_ms, contact=contact, empty=args.empty_close)
+        else:
+            print("Offline illustrative contact simulation.")
+            drive = SimDrive(a, args.sim_breakaway or 0)
+            if args.adaptive:
+                drive.contact = 0.8 if args.sim_contact is None else args.sim_contact
+            feedback, peak = run_cycle(drive, a, SimClock(), hardware=False, record_path=args.record,
+                                       contact=contact, empty=args.empty_close)
+        if args.empty_close:
+            print("Empty cycle released and J7 disabled.")
+            return 0
+        if contact:
+            print(f"Contact candidate {contact.angle:.5f} rad, empty peak {contact.free_peak:.5f} N m. "
+                  "A jam can give the same response.")
+        angles, torques = zip(*feedback)
+        print(f"Hold J7 angle {min(angles):.4f}..{max(angles):.4f} rad, "
+              f"reported motor torque {min(torques):+.4f}..{max(torques):+.4f} N m. "
+              f"Cycle peak {peak:.4f} N m. Release angle reached and J7 disabled.")
+        print("Record axial witness-mark displacement and applied fixture load independently.")
+        return 0
+    except (Abort, OSError, ValueError, TypeError, KeyError, csv.Error, KeyboardInterrupt, EOFError) as exc:
+        warning = " Confirm fixture and drive state at independent cutoff." if args.hardware else ""
+        print(f"Stopped: {exc or 'interrupted'}.{warning}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

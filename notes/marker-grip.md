@@ -1,0 +1,56 @@
+# Stock fingers and a tapered marker
+
+The experiment isolates J7 while J1–J6 rest folded and disabled. It cannot move the arm to paper, detect nib pressure or prove the barrel stayed put. The empty-gripper hand guide does not accommodate a marker.
+
+## Offline checks
+
+Run from this repository. Each CSV must be a new file.
+
+```bash
+python3 -B scripts/marker-grip.py --record trial.csv
+python3 -B scripts/marker-grip.py --empty-close --record empty.csv
+python3 -B scripts/marker-grip.py --adaptive --empty-record empty.csv --sim-contact 0.85 --record adaptive.csv
+python3 -B scripts/marker-grip.py --adaptive --sim-contact 0
+python3 -B scripts/marker-grip.py --sim-breakaway 0.100 --record stuck.csv
+python3 -B -m unittest discover -s tests -p test_marker_grip.py
+```
+
+The first example uses an idealized hard contact halfway through the simulated contact interval, no dry friction and an illustrative viscous shaft. It tests the close, dwell, release and shutdown sequence. The missing-object and stuck examples intentionally fail with exit status 2. A 0.040 N·m example command cannot overcome 0.100 N·m static friction. The latter value comes from a [different gripper's bench summary](https://github.com/Seeed-Projects/reBot-Isaacsim/blob/399a0293198baff67188acf9f67762198b27e4c5/usd/RS-rebot-dev-arm/evidence/breakaway.json). Neither value qualifies a motor command for the installed fingers.
+
+## Adaptive grip without a diameter measurement
+
+Use `--adaptive` for a wrapped or tapered barrel. The simulator can generate an empty reference internally. The simulated obstacle angle goes only to the plant. The detector gets encoder position and reported motor torque. No marker angle or diameter goes into the search. In fixed mode the original `--contact-min` and `--contact-max` still apply.
+
+An `--empty-close` cycle approaches the guarded travel floor without an object, then releases and checks reset. For physical adaptive operation supply a separate `--empty-record` for each matching hardware reference. At least two independent cycles are needed to compare variation. Reproduce the starting pose, fixture, drive, temperature and approach direction. Keep the entire search clear of mechanical stops. The software checks the source, run IDs, motion settings, feedback timing, torque headroom and completed return. The operator must check the actual setup.
+
+The detector takes the largest signed closing effort across all empty closes, including breakaway. It requires free movement before the load rises. When measured closing effort exceeds that envelope by `--torque-margin` (N·m), it freezes the target and commanded torque. The shaft must settle within one encoder count over at least three command periods and the time free motion would span four counts. The wrap can settle within `--hold-drift` (rad). The hold ends on excessive drift or if the excess drops below half the margin. No confirmed contact, a saturated approach or a feedback fault ends the attempt with a disable request. A failed attempt may leave the jaws closed.
+
+Choose the torque margin above actual free-motion variation and the drift bound from permissible travel on the supported fixture. The minimum encoder and torque counts reject quantization ambiguity. They do not qualify the settings. No simulated threshold carries into hardware mode. A free-stroke jam can look like a marker, and the same motor effort can produce different jaw forces. Verify placement and load transfer independently. No result enables a drawing or measures nib load.
+
+With `--record`, the controller prints a unique `run_id` before asking for confirmation. Use that ID for any independent fixture and camera recorder. Each CSV row includes the ID and a `source` of `simulation` or `hardware`. The command issue time (`monotonic_s`) and feedback receipt time (`reply_monotonic_s`) are seconds on the controller's monotonic clock. The motor can sample within this interval. Requested torque precedes quantization toward zero.
+
+Rows remain in memory until after the disable attempt to avoid disk waits during motion. A completed cycle ends in a single `disabled` row with zero request, reset mode 0 and a measured position inside the release tolerance. A fault can leave a partial file even if cleanup sent a reset. A final `fade` row alone cannot confirm disable. Check the terminal result and the independent stop. Neither the CSV nor a reset reply establishes that the marker carried a load.
+
+## Physical prerequisites
+
+The parameter-only inspection is `python3 -B scripts/marker-grip.py --inspect` on the CAN host. Use only one CAN client. A zero filtered current and MIT run mode cannot confirm a disabled drive. Keep the arm supported, verify all drives disabled independently, and use a captive fixture that will catch the object on release or power loss. Keep hands clear and have the operator at the independent cutoff.
+
+The controller sends bounded torque with both motor gains zero. After host failure it cannot issue a stop. The [RS00 manual, CAN communication failure protection](https://files.seeedstudio.com/products/RobStride/Product%20Literature/RS00/RS00User%20Manual251112.pdf#page=13) describes reset after missed commands. Zero disables this protection. This utility refuses powered operation when J7's timeout is off, no longer than the 10 ms command period, or longer than the verified fixture loss budget. It never changes drive parameters. Independently qualify that J7 actually resets under lost commands with the installed firmware, bus traffic and a supported test fixture. Keep J1–J6 settings unchanged.
+
+Use `--help` for input units. Hardware mode requires the following measured inputs in addition to an attended terminal confirmation.
+
+| Inputs | Measurement needed |
+|---|---|
+| `--opened`, `--release-tol` | Staged, unloaded shaft angle and tolerance that guarantee clearance at the catch. |
+| `--close` | Lowest permissible angle of the guarded search, clear of obstructions and end stops. |
+| `--contact-min`, `--contact-max` | Fixed mode only. Acceptable loaded position interval at a given grip height. |
+| `--torque-margin`, `--hold-drift`, `--empty-record` | Adaptive mode only. Calibrated torque separation, allowed shaft drift and matching free-travel logs. |
+| `--effort`, `--yield-rad`, `--trip-effort` | Calibrated shaft torque cap, angular error at that cap, and measured over-torque trip. Use an instrumented compliant surrogate to characterize loading and release. |
+| `--speed`, `--trip-speed` | Reference speed and measured shaft speed trip, including feedback resolution and breakaway. |
+| `--max-loss-ms` | Longest drive timeout the supported fixture tolerates, including travel under the last torque command. |
+
+The software ceiling of 0.14 N·m is 1% of the drive command range. The 0.2 rad/s reference ceiling corresponds to approximately 3 mm/s nominal gap change. These limit the scope of the experiment. They are not force or speed guarantees. Record the closing direction. Friction, pad compression and lost motion make the angle at contact ambiguous.
+
+## Testing retention
+
+Measure two visible barrel marks relative to rigid references on one jaw in a fixed side view. First verify the camera scale with a known displacement while the apparatus is unpowered. Then, for a future supervised grip, hold the marker supported through closure and the baseline. Use a fixture to transfer a known load and restore support before release. Document angle, load, dwell, axial slip, tilt, regrip variation and barrel damage. A supported marker can sit inside the loaded angle window without being gripped. The release and capture fixture must handle that outcome.

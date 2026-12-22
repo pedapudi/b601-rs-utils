@@ -59,23 +59,42 @@ class MarkerGripTests(unittest.TestCase):
         for modes in ([2, 2, 0], [2, 2], [0], [1], []):
             with self.subTest(modes=modes):
                 sock, clock = Mock(), grip.SimClock()
-                pending = iter(modes)
+                drive = grip.J7Drive(sock)
+                drive.possibly_enabled = True
+                # A periodic frame is queued during shutdown. An explicit
+                # stop response must precede the reporting-off request.
+                events = []
+                def send(raw):
+                    cid, _, data = grip.FRAME.unpack(raw)
+                    kind = (cid >> 24) & 31
+                    if kind == 4:
+                        events.extend([(24, 2, .001), (2, 0, .001)])
+                    elif data[6]:
+                        events.append((2, 2, .001))
+                        events.extend((24, m, .01) for m in modes)
+                    else:
+                        self.assertFalse(drive.possibly_enabled)
+                        events.append((2, 0, .024))
+                sock.send.side_effect = send
                 def recv(length):
-                    clock.sleep(.01)
-                    mode = next(pending, None)
-                    if mode is None:
+                    if not events:
                         raise grip.socket.timeout()
-                    return grip.FRAME.pack(grip.CAN_EFF_FLAG | 0x180007fd | (mode << 22), 8,
+                    kind, mode, delay = events.pop(0)
+                    clock.sleep(delay)
+                    return grip.FRAME.pack(grip.CAN_EFF_FLAG | kind << 24 | 0x07fd | (mode << 22), 8,
                                            struct.pack(">HHHH", 32767, 32767, 32767, 200))
                 sock.recv.side_effect = recv
+                def verify(st, expected):
+                    self.assertEqual(st["mode"], expected)
                 if modes == [2, 2, 0]:
-                    run, reset, state = grip.watch_reports(sock, clock, Mock())
-                    self.assertAlmostEqual(run, .02)
-                    self.assertAlmostEqual(reset, .03)
+                    run, reset, state = grip.watch_reports(drive, clock, verify)
+                    self.assertAlmostEqual(run, .021)
+                    self.assertAlmostEqual(reset, .031)
                     self.assertEqual(state["mode"], 0)
                 else:
-                    with self.assertRaises(grip.FeedbackFault):
-                        grip.watch_reports(sock, clock, Mock())
+                    with self.assertRaisesRegex(grip.FeedbackFault, "Explicit J7 stop confirmed"):
+                        grip.watch_reports(drive, clock, verify)
+                self.assertEqual(events, [])
                 self.assertEqual([grip.FRAME.unpack(c.args[0]) for c in sock.send.call_args_list],
                                  [(grip.CAN_EFF_FLAG | cid, 8, data) for cid, data in
                                   [(0x1800fd07, bytes.fromhex("0102030405060100")),

@@ -227,8 +227,9 @@ class WatchdogTrace:
                 yield [round(1000 * (t - self.start), 3), direction, f"{ident & 0x1fffffff:08x}", payload.hex()]
 
 
-def watch_reports(sock, clock, verify):
+def watch_reports(drive, clock, verify):
     """Timestamp unsolicited status changes without sending a probe during silence."""
+    sock = drive.sock
     def reporting(on):
         cid = CAN_EFF_FLAG | (24 << 24) | (HOST << 8) | J7
         sock.settimeout(DT)
@@ -249,14 +250,28 @@ def watch_reports(sock, clock, verify):
         verify(status, status["mode"])
         return reply[0] >> 24, status
 
+    def control_reply(wait, expected):
+        # A report can arrive before a command response. Only type 2
+        # acknowledges the outstanding request on this firmware.
+        end = clock.monotonic() + wait
+        while (left := end - clock.monotonic()) > 0:
+            frame = receive(left)
+            if frame is None or clock.monotonic() > end:
+                break
+            if frame[0] == 2:
+                verify(frame[1], expected)
+                return
+        raise FeedbackFault("missing J7 command acknowledgment during reporting")
+
     # Capture late resets for diagnosis. The acceptance deadline stays at 4 DT.
     start = clock.monotonic()
     last_run = None
     count = 0
+    reporting_confirmed = False
     try:
         reporting(True)
-        # Type 2 is the response to enabling reports. On this drive the
-        # autonomous reports are type 24. Do not count a command reply as one.
+        control_reply(DT, 2)
+        reporting_confirmed = True
         end = start + 10 * FEEDBACK_DEADLINE
         while (left := end - clock.monotonic()) > 0:
             frame = receive(min(left, 2 * FEEDBACK_DEADLINE))
@@ -264,7 +279,7 @@ def watch_reports(sock, clock, verify):
                 break
             kind, status = frame
             if kind != 24:
-                continue
+                raise FeedbackFault("unsolicited command response during J7 silence")
             count += 1
             elapsed = clock.monotonic() - start
             if status["mode"] == 0:
@@ -272,19 +287,29 @@ def watch_reports(sock, clock, verify):
                     raise FeedbackFault("no running report before reset")
                 return last_run, elapsed, status
             last_run = elapsed
-        raise FeedbackFault(f"no autonomous reset in {count} reports, last running at {last_run} s")
+        raise FeedbackFault(f"no autonomous reset observed in {count} reports, last running at {last_run} s")
     finally:
-        # Stop first even with stream traffic queued. The caller requests and
-        # validates a separate disable acknowledgment once the stream is quiet.
+        # Stop and reporting-off both return type 2 without an index. Never
+        # overlap them, discard the first reset reply or count it as automatic.
+        observation = sys.exc_info()[1]
         try:
-            sock.settimeout(DT)
-            sock.send(FRAME.pack(CAN_EFF_FLAG | (4 << 24) | (HOST << 8) | J7, 8, bytes(8)))
-        finally:
-            reporting(False)
-        until = clock.monotonic() + FEEDBACK_DEADLINE
-        while clock.monotonic() < until:
-            if receive(DT) is None:
-                break
+            try:
+                sock.settimeout(DT)
+                sock.send(FRAME.pack(CAN_EFF_FLAG | (4 << 24) | (HOST << 8) | J7, 8, bytes(8)))
+                control_reply(DT, 0)
+                if reporting_confirmed:
+                    drive.possibly_enabled = False
+            finally:
+                reporting(False)
+            # The output has already been stopped. Allow time for the
+            # administrative reply during the drive's reset transition.
+            control_reply(FEEDBACK_DEADLINE, 0)
+        except (Abort, OSError) as exc:
+            stop = "unconfirmed" if drive.possibly_enabled else "confirmed"
+            raise FeedbackFault(f"J7 stop {stop}, reporting cleanup failed: {exc}. "
+                                f"Watchdog observation: {observation}") from exc
+        if observation is not None and not drive.possibly_enabled:
+            raise FeedbackFault(f"{observation}. Explicit J7 stop confirmed") from observation
 
 
 def check_timeout(drive, clock=time, *, stream=False, configure=True):
@@ -321,7 +346,7 @@ def check_timeout(drive, clock=time, *, stream=False, configure=True):
         start = clock.monotonic()
         verify(drive.effort(0), 2)
         if stream:
-            last_run, elapsed, status = watch_reports(drive.sock, clock, verify)
+            last_run, elapsed, status = watch_reports(drive, clock, verify)
             evidence = dict(last_running_report_ms=last_run*1000)
         else:
             last = clock.monotonic()

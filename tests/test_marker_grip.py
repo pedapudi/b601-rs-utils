@@ -27,6 +27,27 @@ def calibration():
 
 
 class MarkerGripTests(unittest.TestCase):
+    def test_observation_survives_missing_stop_ack(self):
+        motor = Mock(possibly_enabled=True)
+        motor.read.side_effect = lambda m, idx, kind: 600 if idx == 0x7028 else 0
+        reset = dict(mode=0, temp=18, pos=0, tau=0)
+        running = dict(reset, mode=2)
+        motor.enable.return_value = running
+        motor.effort.side_effect = [reset] + [running] * 4
+        motor.disable.side_effect = grip.FeedbackFault("no fresh J7 status")
+        with patch.object(grip, "watch_reports", side_effect=grip.FeedbackFault("no autonomous reset")):
+            with self.assertRaisesRegex(grip.FeedbackFault, "no fresh J7 status.*no autonomous reset"):
+                grip.check_timeout(motor, grip.SimClock(), stream=True)
+        motor.disable.assert_called_once()
+
+    def test_watchdog_trace_keeps_command_and_reply_ids_distinct(self):
+        sock = Mock()
+        sock.recv.return_value = grip.FRAME.pack(grip.CAN_EFF_FLAG | 0x188007fd, 8, bytes(8))
+        trace = grip.WatchdogTrace(sock)
+        trace.send(grip.FRAME.pack(grip.CAN_EFF_FLAG | 0x1800fd07, 8, bytes(8)))
+        trace.recv(grip.FRAME.size)
+        self.assertEqual([r[1:3] for r in trace.summary()], [["tx", "1800fd07"], ["rx", "188007fd"]])
+
     def test_silent_observation_brackets_reset_and_stops_first_even_on_fault(self):
         for modes in ([2, 2, 0], [2, 2], [0], [1], []):
             with self.subTest(modes=modes):

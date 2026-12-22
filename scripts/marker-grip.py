@@ -198,6 +198,34 @@ def parked(drive):
     return state
 
 
+class WatchdogTrace:
+    """Keep the diagnostic transactions in memory through shutdown, even on errors."""
+    def __init__(self, sock):
+        self.sock = sock
+        self.settimeout = sock.settimeout
+        self.setblocking = sock.setblocking
+        self.start = time.monotonic()
+        self.frames = []
+
+    def send(self, data):
+        before = time.monotonic()
+        n = self.sock.send(data)
+        self.frames.append((before, "tx", data))
+        return n
+
+    def recv(self, length):
+        data = self.sock.recv(length)
+        self.frames.append((time.monotonic(), "rx", data))
+        return data
+
+    def summary(self):
+        for t, direction, data in self.frames:
+            ident, _, payload = FRAME.unpack(data)
+            kind = (ident >> 24) & 31
+            if kind != 17:
+                yield [round(1000 * (t - self.start), 3), direction, f"{ident & 0x1fffffff:08x}", payload.hex()]
+
+
 def watch_reports(sock, clock, verify):
     """Timestamp unsolicited status changes without sending a probe during silence."""
     def reporting(on):
@@ -218,7 +246,7 @@ def watch_reports(sock, clock, verify):
         if status["mode"] not in (0, 2):
             raise FeedbackFault(f"unexpected J7 report: {status}")
         verify(status, status["mode"])
-        return status
+        return reply[0] >> 24, status
 
     # Capture late resets for diagnosis. The acceptance deadline stays at 4 DT.
     start = clock.monotonic()
@@ -226,11 +254,16 @@ def watch_reports(sock, clock, verify):
     count = 0
     try:
         reporting(True)
+        # Type 2 is the response to enabling reports. On this drive the
+        # autonomous reports are type 24. Do not count a command reply as one.
         end = start + 10 * FEEDBACK_DEADLINE
         while (left := end - clock.monotonic()) > 0:
-            status = receive(min(left, 2 * FEEDBACK_DEADLINE))
-            if status is None:
+            frame = receive(min(left, 2 * FEEDBACK_DEADLINE))
+            if frame is None:
                 break
+            kind, status = frame
+            if kind != 24:
+                continue
             count += 1
             elapsed = clock.monotonic() - start
             if status["mode"] == 0:
@@ -275,8 +308,15 @@ def check_timeout(drive, clock=time, *, stream=False, configure=True):
         verify(drive.exchange((0x12 << 24) | (HOST << 8) | J7, payload), 0)
     if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
         raise FeedbackFault("J7 timeout readback mismatch, enable blocked")
+    evidence = {}
     try:
         verify(drive.enable(), 2)
+        if stream:
+            # Exercise a full watchdog interval at the normal control cadence
+            # before withdrawing the command stream.
+            for _ in range(round(ms / (DT * 1000))):
+                verify(drive.effort(0), 2)
+                clock.sleep(DT)
         start = clock.monotonic()
         verify(drive.effort(0), 2)
         if stream:
@@ -293,7 +333,11 @@ def check_timeout(drive, clock=time, *, stream=False, configure=True):
             evidence = dict(silence_ms=silence*1000)
     finally:
         if drive.possibly_enabled:
-            verify(drive.disable(), 0)
+            previous = sys.exc_info()[1]
+            try:
+                verify(drive.disable(), 0)
+            except (Abort, OSError) as stop:
+                raise FeedbackFault(f"{stop}. Watchdog observation: {previous or evidence}") from stop
     if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
         raise FeedbackFault("J7 lost watchdog setting at reset")
     if status["mode"] != 0 or elapsed > FEEDBACK_DEADLINE:
@@ -580,7 +624,11 @@ def main(argv=None):
                 with ExitStack() as stack:
                     for sig in (signal.SIGHUP, signal.SIGTERM):
                         stack.callback(signal.signal, sig, signal.signal(sig, interrupted))
-                    result = check_timeout(J7Drive(sock), stream=args.observe_timeout)
+                    trace = WatchdogTrace(sock)
+                    try:
+                        result = check_timeout(J7Drive(trace), stream=args.observe_timeout)
+                    finally:
+                        print(json.dumps({"watchdog_ms_direction_id_data": list(trace.summary())}), file=sys.stderr)
                     print(json.dumps(result, allow_nan=False))
             return 0
         except (Abort, OSError, KeyboardInterrupt, EOFError) as exc:

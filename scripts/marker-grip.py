@@ -23,8 +23,8 @@ the fingers before and after. Keep hands out throughout. Record load and
 displacement independently. Motor feedback cannot verify retention or slip.
 An interruption attempts J7 disable. A missing reset reply leaves its state
 unknown. A zero drive timeout can leave torque applied after host loss.
-Only --check-timeout can set J7's volatile watchdog. It tests reset with
-empty jaws and zero commanded effort. Keep power cutoff in reach.
+Only --check-timeout and --observe-timeout can set J7's volatile watchdog.
+Test with empty jaws and zero commanded effort. Keep power cutoff in reach.
 """
 import argparse
 import csv
@@ -51,6 +51,7 @@ from b601_can import (
     FeedbackFault,
     begin,
     collect,
+    parse_frame,
     read_parameter,
     s16,
 )
@@ -197,12 +198,69 @@ def parked(drive):
     return state
 
 
-def check_timeout(drive, clock=time):
+def watch_reports(sock, clock, verify):
+    """Timestamp unsolicited status changes without sending a probe during silence."""
+    def reporting(on):
+        cid = CAN_EFF_FLAG | (24 << 24) | (HOST << 8) | J7
+        sock.settimeout(DT)
+        sock.send(FRAME.pack(cid, 8, bytes([1, 2, 3, 4, 5, 6, int(on), 0])))
+
+    def receive(wait):
+        sock.settimeout(wait)
+        try:
+            reply = parse_frame(sock.recv(FRAME.size))
+        except socket.timeout:
+            return None
+        if (not reply or reply[0] >> 24 not in (2, 24)
+                or reply[0] & 0xffff != (J7 << 8) | HOST):
+            raise FeedbackFault("unexpected traffic in J7 status stream")
+        status = Bus.decode(J7, *reply)
+        if status["mode"] not in (0, 2):
+            raise FeedbackFault(f"unexpected J7 report: {status}")
+        verify(status, status["mode"])
+        return status
+
+    # Capture late resets for diagnosis. The acceptance deadline stays at 4 DT.
+    start = clock.monotonic()
+    last_run = None
+    count = 0
+    try:
+        reporting(True)
+        end = start + 10 * FEEDBACK_DEADLINE
+        while (left := end - clock.monotonic()) > 0:
+            status = receive(min(left, 2 * FEEDBACK_DEADLINE))
+            if status is None:
+                break
+            count += 1
+            elapsed = clock.monotonic() - start
+            if status["mode"] == 0:
+                if last_run is None:
+                    raise FeedbackFault("no running report before reset")
+                return last_run, elapsed, status
+            last_run = elapsed
+        raise FeedbackFault(f"no autonomous reset in {count} reports, last running at {last_run} s")
+    finally:
+        # Stop first even with stream traffic queued. The caller requests and
+        # validates a separate disable acknowledgment once the stream is quiet.
+        try:
+            sock.settimeout(DT)
+            sock.send(FRAME.pack(CAN_EFF_FLAG | (4 << 24) | (HOST << 8) | J7, 8, bytes(8)))
+        finally:
+            reporting(False)
+        until = clock.monotonic() + FEEDBACK_DEADLINE
+        while clock.monotonic() < until:
+            if receive(DT) is None:
+                break
+
+
+def check_timeout(drive, clock=time, *, stream=False, configure=True):
     """J7 only. Observe a reset after silence before requesting explicit disable."""
     state = parked(drive)
     ms = WATCHDOG_TICKS * TIMEOUT_TICK_MS
     if state["J7_timeout_ms"] not in (0, ms):
         raise Abort("existing J7 timeout differs, leave it unchanged")
+    if not configure and state["J7_timeout_ms"] == 0:
+        raise Abort("watchdog is off, no enable")
     origin = state["J7_rad"]
 
     def verify(st, mode):
@@ -221,21 +279,29 @@ def check_timeout(drive, clock=time):
         verify(drive.enable(), 2)
         start = clock.monotonic()
         verify(drive.effort(0), 2)
-        last = clock.monotonic()
-        # Allow half a tick of scheduling slack on either side of the observation.
-        clock.sleep(ms / 1000 + DT / 2)
-        probe = clock.monotonic()
-        status = drive.effort(0)
-        elapsed = clock.monotonic() - start
-        verify(status, 0)
-        if probe - last < ms / 1000 or elapsed > FEEDBACK_DEADLINE:
-            raise FeedbackFault("watchdog observation outside timing window")
+        if stream:
+            last_run, elapsed, status = watch_reports(drive.sock, clock, verify)
+            evidence = dict(last_running_report_ms=last_run*1000)
+        else:
+            last = clock.monotonic()
+            clock.sleep(ms / 1000 + DT / 2)
+            silence = clock.monotonic() - last
+            status = drive.effort(0)
+            elapsed = clock.monotonic() - start
+            if silence < ms / 1000:
+                raise FeedbackFault("watchdog probe was early")
+            evidence = dict(silence_ms=silence*1000)
     finally:
         if drive.possibly_enabled:
             verify(drive.disable(), 0)
     if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
         raise FeedbackFault("J7 lost watchdog setting at reset")
-    return dict(previous_ms=state["J7_timeout_ms"], configured_ms=ms, silence_ms=(probe-last)*1000,
+    if status["mode"] != 0 or elapsed > FEEDBACK_DEADLINE:
+        raise FeedbackFault(f"J7 reset not verified by {FEEDBACK_DEADLINE*1000:g} ms, "
+                            f"{evidence}, mode {status['mode']} at {elapsed*1000:.2f} ms, "
+                            "explicit disable confirmed")
+    verify(status, 0)
+    return dict(previous_ms=state["J7_timeout_ms"], configured_ms=ms, **evidence,
                 reset_observed_by_ms=elapsed*1000, probe=status, disable_confirmed=True)
 
 
@@ -416,7 +482,7 @@ def run_cycle(drive, a, clock, *, hardware, record_path, max_loss_ms=None, conta
             print(f"Confirm drives independently disabled, arm folded, {setup}, "
                   "calibrated limits and tested timeout, hands clear, cutoff attended.")
             action = "empty close" if empty else "close, timed hold"
-            if input(f"Type GRIP J7 for one {action}, release and disable: ") != "GRIP J7":
+            if input(f"Type GRIP J7 for zero-effort timeout test then {action}, release and disable: ") != "GRIP J7":
                 raise Abort("cancelled")
             tty = os.open(os.ttyname(sys.stdin.fileno()), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
             stack.callback(os.close, tty)
@@ -429,6 +495,10 @@ def run_cycle(drive, a, clock, *, hardware, record_path, max_loss_ms=None, conta
                 except BlockingIOError:
                     pass
 
+            preflight(drive, a, max_loss_ms)
+            result = check_timeout(drive, clock, configure=False)
+            if result["reset_observed_by_ms"] > max_loss_ms:
+                raise Abort("observed reset exceeded the fixture loss budget")
             deadline = preflight(drive, a, max_loss_ms)
         writer = None
         if record_path:
@@ -469,6 +539,8 @@ def main(argv=None):
     mode.add_argument("--inspect", action="store_true", help="read-only parameter snapshot, no enable")
     mode.add_argument("--check-timeout", action="store_true",
                       help="attended empty J7 only, set volatile 30 ms watchdog if off and test at zero effort")
+    mode.add_argument("--observe-timeout", action="store_true",
+                      help="like --check-timeout using temporary J7 periodic reports during host silence")
     mode.add_argument("--sim-breakaway", type=float, help="offline dry friction in N m")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--empty-close", action="store_true", help="record unobstructed approach and release")
@@ -493,9 +565,9 @@ def main(argv=None):
         parser.add_argument("--" + dest, type=float, help=desc)
     parser.add_argument("--hold", type=float, default=5, help="timed hold in seconds (maximum 30)")
     args = parser.parse_args(argv)
-    if args.check_timeout:
+    if args.check_timeout or args.observe_timeout:
         if any(value != parser.get_default(name) for name, value in vars(args).items()
-               if name not in ("iface", "check_timeout")):
+               if name not in ("iface", "check_timeout", "observe_timeout")):
             parser.error("timeout check is a separate empty-jaw operation")
         try:
             if not sys.stdin.isatty():
@@ -508,7 +580,8 @@ def main(argv=None):
                 with ExitStack() as stack:
                     for sig in (signal.SIGHUP, signal.SIGTERM):
                         stack.callback(signal.signal, sig, signal.signal(sig, interrupted))
-                    print(json.dumps(check_timeout(J7Drive(sock)), allow_nan=False))
+                    result = check_timeout(J7Drive(sock), stream=args.observe_timeout)
+                    print(json.dumps(result, allow_nan=False))
             return 0
         except (Abort, OSError, KeyboardInterrupt, EOFError) as exc:
             print(f"Timeout check stopped: {exc or 'interrupted'}. Verify state at cutoff.", file=sys.stderr)

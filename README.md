@@ -28,7 +28,7 @@ The hand and circle harnesses use simulated joints. The 3D preview disables geom
 |---|---|
 | `follow-hand.py` and `sim-follow-hand-3d.py` | Simulate by default. Physical control requires `--allow-hardware`. A non-browser run of `follow-hand.py` with that flag starts motion after its startup checks. |
 | `hand-guide.py` | Simulates by default. Physical operation requires `--hardware` and either a local input device or the [SSH controller](notes/hand-guiding.md#control-over-ssh). Read the operating limits before lifting. |
-| `marker-grip.py` | Simulates a supported J7 grip cycle by default. `--inspect` only reads parameters. The [commissioning procedure](notes/marker-grip.md) describes the gated J7-only `--hardware` mode. |
+| `marker-grip.py` | Simulates a supported J7 grip cycle by default. `--inspect` only reads parameters. The attended `--check-timeout` and `--observe-timeout` diagnostics can set the live watchdog and briefly enable J7 at zero requested torque. See the [commissioning procedure](notes/marker-grip.md) before any powered use, including `--hardware`. |
 | `trace-circle.py` | Commands six motors unless given `--dry-run`. |
 | `move-joints.py` | Both move and release use CAN unless given `--dry-run`. They accept J1 and J4–J7. A successful move leaves those joints enabled and holding. |
 | `read-joints.py` | Sends parameter requests and appends a joint snapshot to the calibration log. |

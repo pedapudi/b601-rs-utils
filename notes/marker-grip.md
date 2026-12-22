@@ -41,6 +41,10 @@ An explicit `python3 -B scripts/marker-grip.py --check-timeout` is the separate 
 
 With zero gains and zero requested torque it briefly enables J7, verifies run mode, pauses commands and probes for reset before explicitly disabling. It records an upper bound on when reset was observed, including both transactions. A successful observation within four command periods does not establish exact expiry time, loaded stopping travel or operation amid other bus traffic. Keep the bus exclusive. See the [watchdog definition](https://files.seeedstudio.com/products/RobStride/Product%20Literature/RS00/RS00User%20Manual251112.pdf#page=13) and [live register table](https://files.seeedstudio.com/products/RobStride/Product%20Literature/RS00/RS00User%20Manual251112.pdf#page=25).
 
+If a probe still shows running, use the separate attended `--observe-timeout` diagnostic on empty jaws. It has the same volatile setup, then requests [periodic J7 status](https://files.seeedstudio.com/products/RobStride/Product%20Literature/RS00/RS00User%20Manual251112.pdf#page=22) and sends nothing until a reset report, an error or the observation deadline. This allows up to 400 ms at zero requested effort to distinguish a late reset from no observed reset. The 40 ms acceptance deadline remains unchanged. The observer stops J7, switches reporting off and checks a fresh stop acknowledgment. A report timestamp includes sampling and transport delay.
+
+Before any actual grip cycle, the attended controller also checks expiry at zero effort without writing the watchdog. The observed upper bound must fit the fixture loss budget. A correct register value alone cannot allow motion.
+
 Use `--help` for input units. Hardware mode requires the following measured inputs in addition to an attended terminal confirmation.
 
 | Inputs | Measurement needed |

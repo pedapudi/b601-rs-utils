@@ -27,6 +27,33 @@ def calibration():
 
 
 class MarkerGripTests(unittest.TestCase):
+    def test_silent_observation_brackets_reset_and_stops_first_even_on_fault(self):
+        for modes in ([2, 2, 0], [2, 2], [0], [1], []):
+            with self.subTest(modes=modes):
+                sock, clock = Mock(), grip.SimClock()
+                pending = iter(modes)
+                def recv(length):
+                    clock.sleep(.01)
+                    mode = next(pending, None)
+                    if mode is None:
+                        raise grip.socket.timeout()
+                    return grip.FRAME.pack(grip.CAN_EFF_FLAG | 0x180007fd | (mode << 22), 8,
+                                           struct.pack(">HHHH", 32767, 32767, 32767, 200))
+                sock.recv.side_effect = recv
+                if modes == [2, 2, 0]:
+                    run, reset, state = grip.watch_reports(sock, clock, Mock())
+                    self.assertAlmostEqual(run, .02)
+                    self.assertAlmostEqual(reset, .03)
+                    self.assertEqual(state["mode"], 0)
+                else:
+                    with self.assertRaises(grip.FeedbackFault):
+                        grip.watch_reports(sock, clock, Mock())
+                self.assertEqual([grip.FRAME.unpack(c.args[0]) for c in sock.send.call_args_list],
+                                 [(grip.CAN_EFF_FLAG | cid, 8, data) for cid, data in
+                                  [(0x1800fd07, bytes.fromhex("0102030405060100")),
+                                   (0x0400fd07, bytes(8)),
+                                   (0x1800fd07, bytes.fromhex("0102030405060000"))]])
+
     def test_watchdog_observes_reset_before_stop_and_never_requests_torque(self):
         for scenario in ("off", "set", "different", "ignored", "still_enabled", "late"):
             with self.subTest(scenario=scenario):

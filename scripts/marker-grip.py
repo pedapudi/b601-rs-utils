@@ -56,6 +56,7 @@ from b601_can import (
     s16,
 )
 from b601_contact import SETTINGS, Contact, empty_peak, load_empty
+from b601_j7_guard import LEASE, STOP_BUDGET, guarded
 
 J7 = 7
 LIMIT = LIM[J7 - 1]
@@ -372,6 +373,42 @@ def preflight(drive, a, max_loss_ms):
     return min(FEEDBACK_DEADLINE, state["J7_timeout_ms"] / 1000)
 
 
+def test_controller_loss(drive):
+    """Stall the producer at zero effort. Only the CAN worker may stop the drive."""
+    state = parked(drive)
+    if state["J7_timeout_ms"] != WATCHDOG_TICKS * TIMEOUT_TICK_MS:
+        raise Abort("expected configured J7 watchdog, leaving it unchanged")
+    origin = state["J7_rad"]
+
+    def verify(st, mode):
+        if (st["mode"] != mode or not st["temp"] <= 70 or not abs(st["tau"]) <= LOW_EFFORT
+                or not abs(st["pos"] - origin) <= math.radians(1)):
+            raise FeedbackFault(f"J7 zero-effort check failed: {st}")
+        return st
+
+    with guarded(drive, 0.0) as session:
+        verify(session.effort(0), 0)
+        try:
+            verify(session.enable(), 2)
+            # Supply zero commands for one full drive interval before stalling.
+            start = time.monotonic()
+            for tick in range(round(STOP_BUDGET / DT) + 1):
+                time.sleep(max(0, start + tick * DT - time.monotonic()))
+                verify(session.effort(0), 2)
+            result = session.receive("ended", FEEDBACK_DEADLINE)
+        finally:
+            if session.possibly_enabled:
+                session.disable()
+    if (result["reason"] != "expired" or result["reset"] is None
+            or not LEASE * 1000 <= result["ack_ms"] <= STOP_BUDGET * 1000):
+        raise FeedbackFault(f"controller-loss stop outside acceptance window: {result}")
+    verify(result["reset"], 0)
+    after = parked(drive)
+    if after["J7_timeout_ms"] != state["J7_timeout_ms"]:
+        raise FeedbackFault("J7 watchdog configuration changed")
+    return dict(test="controller_loss", **result, drive_timeout_verified=False)
+
+
 def cycle(drive, a, clock, notice=lambda phase: None, *, deadline=FEEDBACK_DEADLINE, record=None,
           contact=None, empty=False):
     if contact and empty:
@@ -552,6 +589,7 @@ def run_cycle(drive, a, clock, *, hardware, record_path, max_loss_ms=None, conta
             if result["reset_observed_by_ms"] > max_loss_ms:
                 raise Abort("observed reset exceeded the fixture loss budget")
             deadline = preflight(drive, a, max_loss_ms)
+            drive = stack.enter_context(guarded(drive, a.effort))
         writer = None
         if record_path:
             writer = csv.writer(stack.enter_context(open(record_path, "x", newline="")))
@@ -593,6 +631,8 @@ def main(argv=None):
                       help="attended empty J7 only, set volatile 30 ms watchdog if off and test at zero effort")
     mode.add_argument("--observe-timeout", action="store_true",
                       help="like --check-timeout using temporary J7 periodic reports during host silence")
+    mode.add_argument("--test-controller-loss", action="store_true",
+                      help="attended empty J7 at zero effort, exercise the separate CAN worker stop")
     mode.add_argument("--sim-breakaway", type=float, help="offline dry friction in N m")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--empty-close", action="store_true", help="record unobstructed approach and release")
@@ -617,26 +657,30 @@ def main(argv=None):
         parser.add_argument("--" + dest, type=float, help=desc)
     parser.add_argument("--hold", type=float, default=5, help="timed hold in seconds (maximum 30)")
     args = parser.parse_args(argv)
-    if args.check_timeout or args.observe_timeout:
+    if args.check_timeout or args.observe_timeout or args.test_controller_loss:
         if any(value != parser.get_default(name) for name, value in vars(args).items()
-               if name not in ("iface", "check_timeout", "observe_timeout")):
+               if name not in ("iface", "check_timeout", "observe_timeout", "test_controller_loss")):
             parser.error("timeout check is a separate empty-jaw operation")
         try:
             if not sys.stdin.isatty():
                 raise Abort("use an attended terminal")
             print("Supported folded arm, empty jaws, drives disabled, clear and cutoff attended.")
-            if input("Type WATCH J7 for a volatile timeout check with zero effort: ") != "WATCH J7":
+            action = "controller loss" if args.test_controller_loss else "volatile drive timeout"
+            if input(f"Type WATCH J7 for a {action} check with zero effort: ") != "WATCH J7":
                 raise Abort("cancelled")
             with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as sock:
                 sock.bind((args.iface,))
                 with ExitStack() as stack:
                     for sig in (signal.SIGHUP, signal.SIGTERM):
                         stack.callback(signal.signal, sig, signal.signal(sig, interrupted))
-                    trace = WatchdogTrace(sock)
-                    try:
-                        result = check_timeout(J7Drive(trace), stream=args.observe_timeout)
-                    finally:
-                        print(json.dumps({"watchdog_ms_direction_id_data": list(trace.summary())}), file=sys.stderr)
+                    if args.test_controller_loss:
+                        result = test_controller_loss(J7Drive(sock))
+                    else:
+                        trace = WatchdogTrace(sock)
+                        try:
+                            result = check_timeout(J7Drive(trace), stream=args.observe_timeout)
+                        finally:
+                            print(json.dumps({"watchdog_ms_direction_id_data": list(trace.summary())}), file=sys.stderr)
                     print(json.dumps(result, allow_nan=False))
             return 0
         except (Abort, OSError, KeyboardInterrupt, EOFError) as exc:

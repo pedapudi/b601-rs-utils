@@ -39,7 +39,7 @@ def parse_frame(raw):
     if kind == 0x15:
         fault, warn = struct.unpack("<II", data)
         raise FeedbackFault(f"J{motor} fault report: fault 0x{fault:08X} warning 0x{warn:08X}")
-    if kind == 2:
+    if kind in (2, 24):
         bad = [name for bit, name in FAULTS.items() if ident >> bit & 1]
         if bad:
             raise FeedbackFault(f"J{motor} fault bits: {', '.join(bad)}")

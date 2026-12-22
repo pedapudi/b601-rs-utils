@@ -27,6 +27,57 @@ def calibration():
 
 
 class MarkerGripTests(unittest.TestCase):
+    def test_watchdog_observes_reset_before_stop_and_never_requests_torque(self):
+        for scenario in ("off", "set", "different", "ignored", "still_enabled", "late"):
+            with self.subTest(scenario=scenario):
+                initial = {"set": 600, "different": 500}.get(scenario, 0)
+                ticks = initial
+                clock = grip.SimClock()
+                class Probe:
+                    possibly_enabled = False
+                    stops = writes = enables = 0
+                    def read(self, m, index, kind):
+                        return ticks if m == 7 and index == 0x7028 else 0
+                    def effort(self, value):
+                        assert value == 0
+                        if clock.t and scenario == "late":
+                            clock.sleep(.01)
+                        run = self.possibly_enabled and (not clock.t or scenario == "still_enabled")
+                        return dict(mode=2 if run else 0, pos=0, tau=0, temp=20)
+                    def exchange(self, cid, data):
+                        nonlocal ticks
+                        assert cid == 0x1200FD07 and data == bytes.fromhex("2870000058020000")
+                        self.writes += 1
+                        if scenario != "ignored":
+                            ticks = 600
+                        return self.effort(0)
+                    def enable(self):
+                        self.possibly_enabled = True
+                        self.enables += 1
+                        return self.effort(0)
+                    def disable(self):
+                        self.possibly_enabled = False
+                        self.stops += 1
+                        return self.effort(0)
+                probe = Probe()
+                if scenario in ("off", "set"):
+                    self.assertTrue(grip.check_timeout(probe, clock)["disable_confirmed"])
+                else:
+                    with self.assertRaises(grip.Abort):
+                        grip.check_timeout(probe, clock)
+                self.assertEqual(probe.writes, int(initial == 0))
+                self.assertEqual(probe.enables, int(scenario not in ("different", "ignored")))
+                self.assertEqual(probe.enables, probe.stops)
+                self.assertFalse(probe.possibly_enabled)
+
+    def test_timeout_check_is_separate_and_attended(self):
+        with patch("socket.socket", side_effect=AssertionError("CAN opened")), redirect_stderr(io.StringIO()):
+            with patch.object(sys.stdin, "isatty", return_value=False):
+                self.assertEqual(grip.main(["--check-timeout"]), 2)
+            for flag in ("--hardware", "--empty-close", "--adaptive", "--inspect"):
+                with self.assertRaises(SystemExit):
+                    grip.main(["--check-timeout", flag])
+
     def test_delayed_feedback_does_not_substitute_for_sustained_contact(self):
         detector = grip.Contact(calibration(), .0104, .002, .005)
         for t, q in [(0, .96), (.031, .957)]:

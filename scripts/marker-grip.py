@@ -23,8 +23,8 @@ the fingers before and after. Keep hands out throughout. Record load and
 displacement independently. Motor feedback cannot verify retention or slip.
 An interruption attempts J7 disable. A missing reset reply leaves its state
 unknown. A zero drive timeout can leave torque applied after host loss.
-This program never writes drive parameters. Verify actual timeout behavior
-with independent support before relying on it. Keep power cutoff in reach.
+Only --check-timeout can set J7's volatile watchdog. It tests reset with
+empty jaws and zero commanded effort. Keep power cutoff in reach.
 """
 import argparse
 import csv
@@ -69,6 +69,7 @@ SETTLE_S = 1.0
 MAX_RUN_S = 120  # finite attended commissioning cycle, including return
 FEEDBACK_DEADLINE = 4 * DT  # bound on feedback age, including scheduler jitter
 TIMEOUT_TICK_MS = 0.05  # J7 CAN_TIMEOUT units, 20,000 counts per second
+WATCHDOG_TICKS = round(3 * DT * 1000 / TIMEOUT_TICK_MS)  # 3 control periods
 
 
 @dataclass
@@ -186,13 +187,60 @@ def inspect_gripper(drive):
     }
 
 
-def preflight(drive, a, max_loss_ms):
+def parked(drive):
     state = inspect_gripper(drive)
     for m in range(1, 7):
         if not abs(state["arm_rad"][m-1]) <= math.radians(4) or state["current_A"][m-1] != 0:
             raise Abort(f"J{m} folded pose/zero-current check failed")
     if state["J7_run_mode"] != 0 or state["current_A"][-1] != 0:
         raise Abort("J7 must be in MIT mode with zero filtered current")
+    return state
+
+
+def check_timeout(drive, clock=time):
+    """J7 only. Observe a reset after silence before requesting explicit disable."""
+    state = parked(drive)
+    ms = WATCHDOG_TICKS * TIMEOUT_TICK_MS
+    if state["J7_timeout_ms"] not in (0, ms):
+        raise Abort("existing J7 timeout differs, leave it unchanged")
+    origin = state["J7_rad"]
+
+    def verify(st, mode):
+        # Compare to staged position throughout, including the reset reply.
+        if (st["mode"] != mode or not st["temp"] <= 70 or not abs(st["tau"]) <= LOW_EFFORT
+                or not abs(st["pos"] - origin) <= math.radians(1)):
+            raise FeedbackFault(f"unexpected J7 watchdog status, expected mode {mode}: {st}")
+
+    verify(drive.effort(0), 0)
+    if state["J7_timeout_ms"] == 0:
+        payload = struct.pack("<H2xI", 0x7028, WATCHDOG_TICKS)
+        verify(drive.exchange((0x12 << 24) | (HOST << 8) | J7, payload), 0)
+    if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
+        raise FeedbackFault("J7 timeout readback mismatch, enable blocked")
+    try:
+        verify(drive.enable(), 2)
+        start = clock.monotonic()
+        verify(drive.effort(0), 2)
+        last = clock.monotonic()
+        # Allow half a tick of scheduling slack on either side of the observation.
+        clock.sleep(ms / 1000 + DT / 2)
+        probe = clock.monotonic()
+        status = drive.effort(0)
+        elapsed = clock.monotonic() - start
+        verify(status, 0)
+        if probe - last < ms / 1000 or elapsed > FEEDBACK_DEADLINE:
+            raise FeedbackFault("watchdog observation outside timing window")
+    finally:
+        if drive.possibly_enabled:
+            verify(drive.disable(), 0)
+    if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
+        raise FeedbackFault("J7 lost watchdog setting at reset")
+    return dict(previous_ms=state["J7_timeout_ms"], configured_ms=ms, silence_ms=(probe-last)*1000,
+                reset_observed_by_ms=elapsed*1000, probe=status, disable_confirmed=True)
+
+
+def preflight(drive, a, max_loss_ms):
+    state = parked(drive)
     if not a.effort <= state["J7_limit_Nm"] <= LIMIT["t"]:
         raise Abort("J7 torque limit is incompatible with this cycle")
     # Torque-only mode has no position spring to stop a closing jaw if the host
@@ -419,6 +467,8 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hardware", action="store_true")
     mode.add_argument("--inspect", action="store_true", help="read-only parameter snapshot, no enable")
+    mode.add_argument("--check-timeout", action="store_true",
+                      help="attended empty J7 only, set volatile 30 ms watchdog if off and test at zero effort")
     mode.add_argument("--sim-breakaway", type=float, help="offline dry friction in N m")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--empty-close", action="store_true", help="record unobstructed approach and release")
@@ -443,6 +493,26 @@ def main(argv=None):
         parser.add_argument("--" + dest, type=float, help=desc)
     parser.add_argument("--hold", type=float, default=5, help="timed hold in seconds (maximum 30)")
     args = parser.parse_args(argv)
+    if args.check_timeout:
+        if any(value != parser.get_default(name) for name, value in vars(args).items()
+               if name not in ("iface", "check_timeout")):
+            parser.error("timeout check is a separate empty-jaw operation")
+        try:
+            if not sys.stdin.isatty():
+                raise Abort("use an attended terminal")
+            print("Supported folded arm, empty jaws, drives disabled, clear and cutoff attended.")
+            if input("Type WATCH J7 for a volatile timeout check with zero effort: ") != "WATCH J7":
+                raise Abort("cancelled")
+            with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as sock:
+                sock.bind((args.iface,))
+                with ExitStack() as stack:
+                    for sig in (signal.SIGHUP, signal.SIGTERM):
+                        stack.callback(signal.signal, sig, signal.signal(sig, interrupted))
+                    print(json.dumps(check_timeout(J7Drive(sock)), allow_nan=False))
+            return 0
+        except (Abort, OSError, KeyboardInterrupt, EOFError) as exc:
+            print(f"Timeout check stopped: {exc or 'interrupted'}. Verify state at cutoff.", file=sys.stderr)
+            return 2
     search = args.adaptive or args.empty_close
     if args.inspect and (args.record or search):
         parser.error("inspection prints JSON only")

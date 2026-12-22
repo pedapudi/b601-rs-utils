@@ -34,6 +34,7 @@ class FakeBus:
         self.commands = []
         self.disabled = []
         self.rest_mode = 0
+        self.yaw_offset = 0.0
 
     def read_param(self, *_):
         return 0
@@ -49,6 +50,9 @@ class FakeBus:
                     for m in self.active_ids}
         self.commands.append((list(q), list(self.kp), list(self.kd), list(ff)))
         measured = list(q)
+        if q[1] > 0.4:
+            # Fixed elevated encoder reading, independent of the controller's target.
+            measured[4] = self.yaw_offset
         if 1050 <= len(self.commands) < 1150 and self.kp[0] == 0:
             measured[0] += 0.0002  # operator slowly moves the base while guiding
         if len(self.commands) > 1500 and not any(self.kp) and not any(ff):
@@ -95,6 +99,7 @@ class HandGuideTest(unittest.TestCase):
     def test_consent_hold_and_return(self):
         clock = Clock()
         bus = FakeBus()
+        bus.yaw_offset = math.radians(0.18)
         trace = guide.load_trace()
         # Hold the selected control during seconds 9–12; withhold return authority until 15 s.
         with patch.object(guide, "time", clock), patch.object(guide, "held", lambda *_: 9 < clock.t < 12), \
@@ -104,7 +109,9 @@ class HandGuideTest(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             guide.run_hardware(bus, 0, guide.DEADMAN_KEYS["space"], 1, trace)
         _, kp, kd, ff = bus.commands[1100]
-        self.assertEqual(kp, [0.0]*6)
+        self.assertEqual(kp, [0, 0, 0, 0, trace.KP[4], 0])
+        for q, gains, _, _ in bus.commands[900:1800]:
+            self.assertEqual((q[4], gains[4]), (0, trace.KP[4]))
         self.assertEqual(kd, trace.KD)
         self.assertGreater(abs(ff[2]), 1.0)
         self.assertAlmostEqual(bus.commands[1490][0][0] - bus.commands[800][0][0], 0.02)

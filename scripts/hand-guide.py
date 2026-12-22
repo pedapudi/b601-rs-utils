@@ -40,6 +40,7 @@ REJOIN_TICKS = round(3 * RATE)
 QUIET_TICKS = round(RATE)
 GUIDE_SPEED = 0.5  # rad/s, instantaneous limit for guiding and stationary checks
 QUIET_SPEED = 0.08  # rad/s, corroborated by both displacement and mean velocity
+YAW = 4  # J5, zero-based. Only the other five joints become compliant.
 
 
 class Stationary:
@@ -125,6 +126,7 @@ def support_bias(ready, positions, gains):
     mean = [math.fsum(axis) / len(positions) for axis in zip(*positions)]
     residual = [k * (goal - actual) for k, goal, actual in zip(gains, ready, mean)]
     limits = [abs((1 - scale) * g) for scale, g in zip(FF_SCALE, kin.gravity(mean))]
+    limits[YAW] = 0.0  # Its position spring stays active even if gravity calibration changes.
     return [max(-limit, min(limit, value)) for value, limit in zip(residual, limits)]
 
 
@@ -235,7 +237,7 @@ def remote_session(link, hardware):
                 arm = ("Physical arm within folded limits. Typing lift confirms you verified locally "
                        "that drives are disabled and the gripper is empty."
                        if hardware else "Simulated arm.")
-                link.message = f"{arm} {policy} Use status to refresh or quit to close."
+                link.message = f"{arm} J5 holds wrist yaw during guidance. {policy} Use status to refresh or quit to close."
         command = link.poll(state, {}, snapshot=snapshot)
         if command == "status":
             snapshot = None
@@ -285,7 +287,11 @@ def remote_session(link, hardware):
 
 def rejoin_point(origin, ready, index, trace):
     s = trace.ease(index / REJOIN_TICKS)
-    return [a + (b - a) * s for a, b in zip(origin, ready)], s
+    target = [a + (b - a) * s for a, b in zip(origin, ready)]
+    # Keep the checked path and executed path identical. Using measured J5 as
+    # the first target here would unload the wrist just as return begins.
+    target[YAW] = ready[YAW]
+    return target, s
 
 
 def check_rejoin(origin, ready, trace, hold, state):
@@ -359,7 +365,7 @@ def ssh_guide(link, tick, state, ready, quiet, trace):
                 if command:
                     link.message = "Use guide off before return."
             capture = state()[0]
-            link.history.append(f"{reason}, zero stiffness ticks {zero_ticks}")
+            link.history.append(f"{reason}, J5 held, five-axis zero stiffness ticks {zero_ticks}")
             # The operator may reconnect after capture has already completed.
             # The phase in the prompt is live, this message explains the event.
             link.message = f"Guiding ended ({reason})."
@@ -444,7 +450,7 @@ def run_hardware(bus, button, key, terminal, trace, *, link=None):
 
     bias = [0.0] * 6
 
-    def tick(target, spring, damping, ff_scale, transfer=0.0, phase="lifting"):
+    def tick(target, spring, damping, ff_scale, transfer=0.0, phase="lifting", *, hold_yaw=False):
         nonlocal st, sampled, deadline
         now = time.monotonic()
         if sampled is not None and now - sampled > 4 * DT:
@@ -454,6 +460,12 @@ def run_hardware(bus, button, key, terminal, trace, *, link=None):
         ff = [g + transfer * b for g, b in zip(ff, bias)]
         bus.kp = [v * spring for v in trace.KP]
         bus.kd = [v * damping for v in trace.KD]
+        if hold_yaw:
+            # Preserve the lift endpoint and its restoring torque. Never rewrite
+            # the measured pose used by the drift, velocity and return checks.
+            target = list(target)
+            target[YAW] = ready[YAW]
+            bus.kp[YAW] = trace.KP[YAW]
         st = bus.mit_all(target, 1.0, ff)
         sampled = now
         record_status(bus, st, target, math.radians(3), measured_at=sampled)
@@ -478,11 +490,12 @@ def run_hardware(bus, button, key, terminal, trace, *, link=None):
     if quiet:
         # Learn only during the unloaded ready hold, before inviting contact.
         bias = support_bias(ready, stationary.positions, trace.KP)
+    guide_tick = partial(tick, hold_yaw=True)
     if link is not None:
-        origin, transfer = ssh_guide(link, tick, lambda: (pose(), speeds(), sampled), ready, quiet, trace)
+        origin, transfer = ssh_guide(link, guide_tick, lambda: (pose(), speeds(), sampled), ready, quiet, trace)
     else:
         if quiet:
-            announce(terminal, "Ready. Release then hold the guide control. Release it to capture the pose.")
+            announce(terminal, "Ready. J5 holds wrist yaw. Release then hold the guide control. Release it to capture the pose.")
         else:
             announce(terminal, "Ready pose did not settle. Skipping hand guiding.")
         wait_start = time.monotonic()
@@ -492,7 +505,7 @@ def run_hardware(bus, button, key, terminal, trace, *, link=None):
             if pressed and released:
                 break
             released |= not pressed
-            tick(ready, 1, 1, 1)
+            guide_tick(ready, 1, 1, 1)
         else:
             released = False
         start = time.monotonic()
@@ -506,14 +519,14 @@ def run_hardware(bus, button, key, terminal, trace, *, link=None):
             spring = max(0.0, spring - DT)
             # While fading the spring, follow the measured position so no old target pulls back.
             transfer = 1.0
-            tick(pose(), spring, 1, 1, transfer)
+            guide_tick(pose(), spring, 1, 1, transfer)
         capture = pose()
         termios.tcflush(terminal, termios.TCIFLUSH)
-        announce(terminal, "Holding here. Release the control, clear hands and path, then type RETURN.")
+        announce(terminal, "Holding here. J5 retains its target. Release the control, clear hands and path, then type RETURN.")
         stationary = Stationary()
         while True:
             spring = min(1, spring + DT)
-            tick(capture, spring, 1, 1, transfer)
+            guide_tick(capture, spring, 1, 1, transfer)
             quiet = stationary.update(pose(), speeds(), not consent(), sampled_at=sampled)
             line = return_line(terminal)
             if line is not None:
@@ -566,7 +579,8 @@ def simulate():
         load = gravity_torques(q)
         for i in range(6):
             push = 1.0 if i == 2 and t < 0.5 else 0.0
-            v[i] += DT * (ff[i] - load[i] + push - trace.KD[i] * v[i]) / inertia[i]
+            spring = trace.KP[i] * (ready[i] - q[i]) if i == YAW else 0.0
+            v[i] += DT * (ff[i] - load[i] + push + spring - trace.KD[i] * v[i]) / inertia[i]
             q[i] += DT * v[i]
         peak = max(peak, abs(v[2]))
         reason = guidance_bounds(q, v, ready)

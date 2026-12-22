@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import socket
 import sys
@@ -187,11 +188,52 @@ class SessionTest(unittest.TestCase):
     def test_explicit_guide_off_and_checked_return(self):
         operator = Operator()
         self.session(operator)
-        self.assertIn("guide off, zero stiffness ticks 45", operator.history)
+        self.assertIn("guide off, J5 held, five-axis zero stiffness ticks 45", operator.history)
         self.assertIn("operator return", operator.history)
         self.assertIn("checking return", operator.phases)
-        self.assertTrue(any(kp == [0]*6 and kd == self.trace.KD and abs(ff[2]) > 1
+        self.assertTrue(any(kp == [0, 0, 0, 0, self.trace.KP[4], 0] and kd == self.trace.KD and abs(ff[2]) > 1
                             for _, kp, kd, ff in self.bus.commands))
+        self.assertFalse(self.bus.enabled)
+
+    def test_yaw_preload_survives_capture_disconnect_and_rejoin(self):
+        for drop in (None, "softening", "guiding", "capturing"):
+            with self.subTest(drop=drop):
+                self.clock, self.bus = Clock(), FakeBus()
+                self.bus.yaw_offset = math.radians(0.18)
+                operator = Operator(drop=drop, auto=True)
+                poll = operator.poll
+                checked = set()
+
+                def observe(phase, st):
+                    if phase not in ("lifting", "releasing"):
+                        target, kp, kd, _ = self.bus.commands[-1]
+                        self.assertEqual(target[4], 0)
+                        self.assertEqual(kp[4], self.trace.KP[4])
+                        self.assertEqual(kd[4], self.trace.KD[4])
+                        if phase != "returning":
+                            self.assertEqual(st[5]["pos"], self.bus.yaw_offset)
+                        checked.add(phase)
+                    return poll(phase, st)
+
+                operator.poll = observe
+                self.session(operator)
+                self.assertTrue({"capturing", "holding", "checking return", "returning"} <= checked)
+                self.assertEqual(self.bus.commands[-1][1:], ([0]*6, [0]*6, [0]*6))
+                self.assertFalse(self.bus.enabled)
+
+    def test_held_yaw_is_still_monitored_during_guidance(self):
+        operator = Operator(auto=True)
+        poll = operator.poll
+
+        def disturb(phase, st):
+            if phase == "guiding":
+                self.bus.yaw_offset = math.radians(1.1)
+            return poll(phase, st)
+
+        operator.poll = disturb
+        self.session(operator)
+        self.assertTrue(any("hands-off drift limit" in event for event in operator.history))
+        self.assertIn("checking return", operator.phases)
         self.assertFalse(self.bus.enabled)
 
     def test_disconnect_during_guide_with_no_clearance_waits_for_authorization(self):
@@ -199,7 +241,7 @@ class SessionTest(unittest.TestCase):
         self.session(operator)
         self.assertIn("operator return", operator.history)
         self.assertNotIn("automatic return", operator.history)
-        self.assertIn("link lost, zero stiffness ticks 20", operator.history)
+        self.assertIn("link lost, J5 held, five-axis zero stiffness ticks 20", operator.history)
         self.assertEqual(operator.message, "Guiding ended (link lost).")
         self.assertFalse(self.bus.enabled)
 

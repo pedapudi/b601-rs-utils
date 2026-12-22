@@ -2,7 +2,13 @@
 
 Run `python3 scripts/hand-guide.py` for an offline push-and-release demonstration. It applies a 1 N·m push to the gravity-loaded elbow for half a second, then releases it. In the idealized plant the joint slows and stays near its new position. The model uses illustrative diagonal inertias and matching calibrated gravity on the plant and controller sides. It demonstrates the control law, without predicting contact forces, stiction or drift on a real arm.
 
-The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero. It never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. The stock arm completed a [short hands-off test through zero stiffness, capture and return](gravity-trials-2026-12-21.md#ssh-guide-on-and-guide-off). No one pushed or repositioned the physical arm.
+The guide controller sends zero desired velocity, the calibrated URDF gravity torque at the latest measured J1–J6 pose and the existing motor damping gains. Over one second it fades position stiffness to zero on J1–J4 and J6. J5 retains its original wrist yaw target and position gain. The guide controller never commands J7. A real arm can drift under calibration error, link friction, cable loads or an unexpected payload. The earlier six-axis fade completed a [short hands-off test through zero stiffness, capture and return](gravity-trials-2026-12-21.md#ssh-guide-on-and-guide-off). No one pushed or repositioned the physical arm.
+
+## Wrist yaw during guidance
+
+Both SSH and local guidance keep J5 at the lift endpoint target with the stock position gain of 50 N·m/rad and damping of 4 N·m·s/rad. In an unloaded trial with all six springs removed, J5 moved about 0.33° as the wrist unloaded. At the elevated pose the yaw axis was nearly vertical. Removing its restoring torque shifted the modeled gripper point by about a millimetre. Keeping the target preserves this torque without assuming a constant external load. J5 resists rotation. Do not twist the wrist. Base motion can still rotate the tool in world coordinates.
+
+Capture restores the other five springs around their measured angles. J5 retains its original target through early capture, link loss, the return check and the three-second rejoin. The subsequent descent follows the original path back to the measured folded angles and fades **all six** gains at rest. Feedback, gravity, drift and tracking checks still use the actual J5 reading. A guide tick with five axes at zero stiffness still has position control on J5.
 
 ## Holding torque and drift
 
@@ -19,7 +25,7 @@ B601_TEST_URDF="$HOME/.cache/b601-rs/reBotArm_control_py/urdf/RS/urdf/ReBot_Arm_
   .venv/bin/python -B -m unittest discover -s tests -p test_guide_dynamics.py -v
 ```
 
-In the coupled model, removing the spring without transferring support initially let the tip approach folded height after about two seconds with no external push. With the transfer in place, the controller completed a 15 s guide interval. Results depend on how the simulation treats static friction.
+In the coupled model, removing the spring without transferring support initially let the tip approach folded height after about two seconds with no external push. With the transfer in place, the earlier six-axis fade completed a 15 s guide interval. Results depend on how the simulation treats static friction.
 
 | Model and input | Result |
 |---|---|
@@ -60,8 +66,8 @@ On hardware the inspection checks for other CAN receivers, listens for traffic a
 | `status` | Refresh the inspection from idle or diagnostic. During motion report feedback from the active loop, including angles, drive modes, torque and temperature. |
 | `quit` | Close an idle or diagnostic inspection. |
 | `lift` | From idle, confirm local checks, repeat the arm checks, validate the path and lift 50 mm up and forward. SSH permission is checked before the first MIT command and again before enable. |
-| `guide on` | From stationary ready, fade stiffness to zero over one second, retain damping and add the bounded holding bias. |
-| `guide off` | During the fade or guiding, capture the measured pose and restore stiffness over one second. |
+| `guide on` | From stationary ready, fade J1–J4 and J6 stiffness to zero over one second, retain damping and add the bounded holding bias. |
+| `guide off` | During the fade or guiding, capture the five compliant joints and restore their stiffness over one second. |
 | `return` | Once holding steady for a second and visually clear, check the rejoin path, descend, fade gains, check folded stability and confirm disable. From idle or diagnostic this only closes the inspection. |
 
 Type commands one at a time after seeing the corresponding state. One guide interval is permitted per lift. An automatic end to guiding also captures the pose. A guide time limit, a boundary or a disconnect never authorizes a second guide interval. A new session starts from folded rest.
@@ -98,7 +104,7 @@ The experimental hardware entry point requires Linux, the correctly zeroed stock
 
 1. Select the local evdev input device and CAN interface. For gamepad A use `python3 scripts/hand-guide.py --hardware --iface can0 --deadman /dev/input/eventN`. For a keyboard add `--deadman-key space` and use that keyboard’s event device. Substitute the actual event number. The process needs permission to query that device. It checks the selected key's capability and polls its pressed bit without reading or logging evdev input events. An SSH terminal alone cannot supply physical Space consent.
 2. With drives disabled, the selected control released and the lift path clear, type `LIFT`. The program rechecks folded position, drive mode, gripper position, zero filtered current and control release. It checks the disabled status of all six arm joints at zero gain before enabling the first one. The arm stiffens on the stops with zero gravity torque and follows the checked lift. Keep the arm unloaded until the ready prompt.
-3. After the ready prompt release the control, then hold it within 15 seconds to guide. Releasing it, reaching 15 seconds of guiding, or crossing the local position or speed boundary ends guiding. The arm captures its measured pose and ramps stiffness back in. A disconnected input device also withdraws consent.
+3. After the ready prompt release the control, then hold it within 15 seconds to guide. Releasing it, reaching 15 seconds of guiding, or crossing the local position or speed boundary ends guiding. The arm captures the five compliant angles and ramps their stiffness back in. J5 holds its target. A disconnected input device also withdraws consent.
 4. Release the control, clear hands and the complete return path, then type `RETURN` after the holding prompt and one stationary second. If using Space in the same terminal, clear any auto-repeated spaces with Ctrl-U before typing. The controller rejoins the lift endpoint over three seconds and descends over five. At folded rest it fades gains to zero and observes the settling joints before requesting confirmed disable. A new invocation is needed for another session.
 
 The stationary check observes 100 intervals at 100 Hz, allowing one tick of scheduling jitter in the total elapsed time. It requires each encoder to span less than 0.25° over the window. Between samples it permits motion at 0.08 rad/s plus one position increment for rounding. The signed mean of each drive's reported velocities must stay within ±0.08 rad/s. A missing interval longer than 40 ms, a nonmonotonic clock, an instantaneous speed above 0.5 rad/s or invalid feedback invalidates the window.

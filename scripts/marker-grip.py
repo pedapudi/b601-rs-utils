@@ -337,7 +337,15 @@ def check_timeout(drive, clock=time, *, stream=False, configure=True):
             try:
                 verify(drive.disable(), 0)
             except (Abort, OSError) as stop:
-                raise FeedbackFault(f"{stop}. Watchdog observation: {previous or evidence}") from stop
+                reason = f"{stop}. Watchdog observation: {previous or evidence}"
+                # An index-matched parameter reply separates the old status
+                # traffic from a new stop. Never qualify the failed trial.
+                try:
+                    drive.read(J7, 0x701A, "f32")
+                    verify(drive.disable(), 0)
+                except (Abort, OSError) as failure:
+                    raise FeedbackFault(f"{reason}. J7 disable still unconfirmed: {failure}") from stop
+                raise FeedbackFault(f"{reason}. Separate J7 stop confirmed reset, trial failed") from stop
     if drive.read(J7, 0x7028, "u32") != WATCHDOG_TICKS:
         raise FeedbackFault("J7 lost watchdog setting at reset")
     if status["mode"] != 0 or elapsed > FEEDBACK_DEADLINE:

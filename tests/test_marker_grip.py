@@ -33,12 +33,19 @@ class MarkerGripTests(unittest.TestCase):
         reset = dict(mode=0, temp=18, pos=0, tau=0)
         running = dict(reset, mode=2)
         motor.enable.return_value = running
-        motor.effort.side_effect = [reset] + [running] * 4
-        motor.disable.side_effect = grip.FeedbackFault("no fresh J7 status")
-        with patch.object(grip, "watch_reports", side_effect=grip.FeedbackFault("no autonomous reset")):
-            with self.assertRaisesRegex(grip.FeedbackFault, "no fresh J7 status.*no autonomous reset"):
-                grip.check_timeout(motor, grip.SimClock(), stream=True)
-        motor.disable.assert_called_once()
+        for final, result in [(reset, "confirmed reset, trial failed"),
+                              (running, "still unconfirmed"),
+                              (grip.FeedbackFault("no status"), "still unconfirmed")]:
+            with self.subTest(result=result):
+                motor.reset_mock()
+                motor.effort.side_effect = [reset] + [running] * 4
+                motor.disable.side_effect = [grip.FeedbackFault("no fresh J7 status"), final]
+                with patch.object(grip, "watch_reports", side_effect=grip.FeedbackFault("no autonomous reset")):
+                    with self.assertRaisesRegex(grip.FeedbackFault, "no fresh J7 status.*no autonomous reset.*" + result):
+                        grip.check_timeout(motor, grip.SimClock(), stream=True)
+                self.assertEqual(motor.disable.call_count, 2)
+                self.assertEqual(motor.read.call_args.args, (7, 0x701A, "f32"))
+                self.assertEqual(motor.enable.call_count, 1)
 
     def test_watchdog_trace_keeps_command_and_reply_ids_distinct(self):
         sock = Mock()

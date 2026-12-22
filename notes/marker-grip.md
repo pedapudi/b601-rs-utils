@@ -45,6 +45,10 @@ If a probe still shows running, use the separate attended `--observe-timeout` di
 
 Before any actual grip cycle, the attended controller also checks expiry at zero effort without writing the watchdog. The observed upper bound must fit the fixture loss budget. A correct register value alone cannot allow motion.
 
+**Installed drive result, December 21, 2026.** The zero-effort test on revision `bf698b4` saw 600 counts at `0x7028`. All 40 periodic status reports during the pause carried mode 2. The last was 392.148 ms after the report request. There was no timely acknowledgment to stop during stream shutdown. A subsequent separate stop returned mode 0 in 0.658 ms. Automatic reset remains unverified. No closing stroke was attempted.
+
+The timeout diagnostics log host milliseconds, direction, CAN ID and payload after the stop attempt, excluding parameter reads. A missing acknowledgment triggers a separate stop check after an index-matched current read. The current reading separates transactions. Only a checked reset-mode reply establishes the later stop, and the original test still fails.
+
 Use `--help` for input units. Hardware mode requires the following measured inputs in addition to an attended terminal confirmation.
 
 | Inputs | Measurement needed |
